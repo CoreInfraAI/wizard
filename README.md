@@ -6,6 +6,8 @@ An application for configuring agents to use CoreInfra.
 
 Enable **Подключить `coreinfra-media` для видео, изображений, озвучки и распознавания речи** under **Дополнительные модели** on the agent’s page and apply the change. One switch connects video generation, image generation, speech synthesis (TTS) and transcription (STT). Ask for a video, an image, a voiceover or a transcript in a new ChatGPT Work or Codex chat, or invoke `$coreinfra-video`, `$coreinfra-image`, `$coreinfra-speech` or `$coreinfra-transcription`.
 
+For a paid media request, name the Hub model you want or choose one when the agent asks. If your request leaves the model open, the agent shows suitable models with their current prices and waits for your choice.
+
 The four bundled skills and the `coreinfra_media` MCP registration live in the profile selected by `CODEX_HOME`. The Wizard user daemon listens at `http://127.0.0.1:33789/mcp` and uses a separate local bearer for each enabled agent. Turning the switch off on the ChatGPT / Codex page revokes local access and removes the managed registration and unmodified skill files. The opt-out persists across restarts.
 
 Upgrading from Wizard 1.0.10: existing `coreinfra_video` registrations, skills and local grants are migrated to `coreinfra_media` on the next **Применить**, preserving Codex server restrictions, Claude Desktop `toolPolicy` rules and opt-out state. The legacy `--video-mcp-stdio` flag is still accepted. If you added custom `mcp__coreinfra_video__*` permission rules in Claude Code settings, update them to `mcp__coreinfra_media__*`.
