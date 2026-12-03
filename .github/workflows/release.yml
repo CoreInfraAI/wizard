@@ -56,14 +56,6 @@ jobs:
             target: x86_64-apple-darwin
             xtask: ./target/debug/xtask
             apple_sign: true
-          - name: Windows x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            xtask: ./target/debug/xtask.exe
-          - name: Windows aarch64
-            os: windows-latest
-            target: aarch64-pc-windows-msvc
-            xtask: ./target/debug/xtask.exe
 
     steps:
       - name: Install Linux dependencies
@@ -76,25 +68,30 @@ jobs:
             libwebkit2gtk-4.1-dev \
             patchelf
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
+      - &install-rust
+        name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
           target: ${{ matrix.target }}
           cache-key: release-${{ matrix.target }}
 
-      - name: Build release tool
+      - &build-xtask
+        name: Build release tool
         run: cargo build --locked --package xtask
 
-      - name: Install Node.js
+      - &install-node
+        name: Install Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: crates/wizard-gui/wizard-ui/package-lock.json
 
-      - name: Install frontend dependencies
+      - &install-frontend
+        name: Install frontend dependencies
         working-directory: crates/wizard-gui/wizard-ui
         run: npm ci
 
@@ -132,6 +129,176 @@ jobs:
           if-no-files-found: error
           # A re-run build submits a new disk image.
           overwrite: true
+
+  # Windows executables are compiled and bundled on GitHub-hosted runners. The
+  # self-hosted Euler runner holds the code signing token and only adds signatures.
+  compile-windows:
+    name: Compile (${{ matrix.name }})
+    needs: create-release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy: &windows-targets
+      fail-fast: false
+      # RELEASE_TARGETS: update when adding a Windows release target.
+      matrix:
+        include:
+          - name: Windows x86_64
+            target: x86_64-pc-windows-msvc
+          - name: Windows aarch64
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - *checkout
+      - *install-rust
+      - *build-xtask
+      - *install-node
+      - *install-frontend
+
+      - name: Compile application
+        run: ./target/debug/xtask.exe release-compile-windows --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-app-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/wizard.exe
+          if-no-files-found: error
+          overwrite: true
+
+  sign-windows-app:
+    name: Sign Windows applications
+    needs: compile-windows
+    runs-on: euler
+    environment: windows-release
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      ARTIFACT: windows-app
+
+    # RELEASE_TARGETS: update when adding a Windows release target.
+    steps: &sign-on-euler
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT }}-x86_64-pc-windows-msvc
+          path: ${{ runner.temp }}/sign/${{ env.ARTIFACT }}-x86_64-pc-windows-msvc
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT }}-aarch64-pc-windows-msvc
+          path: ${{ runner.temp }}/sign/${{ env.ARTIFACT }}-aarch64-pc-windows-msvc
+
+      - name: Sign with the release certificate
+        env:
+          WIZARD_SIGNING_PIN: ${{ secrets.WINDOWS_SIGNING_PIN }}
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/sign/*/*.exe)
+          if [[ ${#files[@]} -ne 2 || $(find "$RUNNER_TEMP/sign" ! -type d | wc -l) -ne 2 ]]; then
+            echo "::error::Expected exactly one executable per architecture to sign."
+            exit 1
+          fi
+          /usr/share/wizard-signing/sign "${files[@]}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/sign
+          if-no-files-found: error
+          overwrite: true
+
+  bundle-windows:
+    name: Bundle (${{ matrix.name }})
+    needs: sign-windows-app
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy: *windows-targets
+
+    steps:
+      - *checkout
+      - *install-rust
+      - *build-xtask
+      - *install-node
+      - *install-frontend
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-windows-app
+          path: signed-windows-app
+
+      - name: Bundle the signed application
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          mkdir -p "target/$TARGET/release"
+          cp "signed-windows-app/windows-app-$TARGET/wizard.exe" "target/$TARGET/release/wizard.exe"
+          ./target/debug/xtask.exe release-build --prebuilt --target "$TARGET" --output release-assets
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-${{ matrix.target }}
+          path: release-assets/*.exe
+          if-no-files-found: error
+          overwrite: true
+
+  sign-windows-installer:
+    name: Sign Windows installers
+    needs: bundle-windows
+    runs-on: euler
+    environment: windows-release
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      ARTIFACT: windows-installer
+
+    steps: *sign-on-euler
+
+  upload-windows:
+    name: Verify and upload Windows installers
+    needs: sign-windows-installer
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - *checkout
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache-key: upload-windows
+
+      - *build-xtask
+      - *install-node
+      - *install-frontend
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-windows-installer
+          path: signed-windows-installer
+
+      - name: Verify Authenticode signatures
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory release-assets | Out-Null
+          Move-Item signed-windows-installer/*/*.exe release-assets
+          ./crates/wizard-gui/windows/verify-installers.ps1 -Directory release-assets
+
+      - name: Sign updater assets
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./target/debug/xtask.exe sign-windows-updates --directory release-assets
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
 
   notarize:
     name: Notarize (${{ matrix.name }})
@@ -190,6 +357,7 @@ jobs:
       - create-release
       - build
       - notarize
+      - upload-windows
     runs-on: ubuntu-latest
 
     steps:

@@ -151,6 +151,8 @@ The generated files are located at these paths relative to the repository root:
 
 `*` represents the filename, which depends on the application version and architecture.
 
+See the [Windows release signing instructions](crates/wizard-gui/windows/README.md#windows-release-signing).
+
 ### Working on the interface on macOS
 
 Run these commands from the repository root. Quit any running Wizard first: the

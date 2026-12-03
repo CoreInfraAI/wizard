@@ -1,4 +1,6 @@
-# Windows uninstall
+# Windows packaging
+
+## Windows uninstall
 
 The NSIS pre-uninstall hook invokes the installed executable with
 `--uninstall-proxy` before Tauri checks running processes or deletes files.
@@ -46,3 +48,17 @@ Before release, also test the **built NSIS installer**:
 
 Recheck the hook position, `MAINBINARYNAME`, `PassiveMode`, and
 `DeleteAppDataCheckboxState` when updating Tauri's NSIS template.
+
+## Windows release signing
+
+Stable releases compile and bundle the Windows application on GitHub-hosted runners. The certificate lives on a hardware token attached to the self-hosted `euler` runner, so the release workflow sends that runner two rounds of artifacts and gets them back signed:
+
+1. `compile-windows` builds `wizard.exe` for each architecture.
+2. `sign-windows-app` signs both executables on `euler`.
+3. `bundle-windows` builds the NSIS installers around the signed executables.
+4. `sign-windows-installer` signs both installers on `euler`.
+5. `upload-windows` checks the publisher, timestamp and architecture of each installer and its embedded `wizard.exe`, creates the updater signatures and uploads the release assets.
+
+The `euler` jobs run no code from this repository. They download the artifacts, run the signing command installed on the runner and upload the result. The token PIN is the `WINDOWS_SIGNING_PIN` secret of the `windows-release` environment, which only `v*` tags can use. The uninstaller that NSIS generates is not signed.
+
+Development prereleases are not Authenticode-signed.
