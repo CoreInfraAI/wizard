@@ -51,8 +51,17 @@ enum Commands {
         #[arg(long)]
         dev: bool,
     },
+    /// Compile the stable Windows application without bundling it.
+    ReleaseCompileWindows {
+        /// Rust target triple to build.
+        #[arg(long)]
+        target: String,
+    },
     /// Build, rename, and stage release artifacts.
     ReleaseBuild {
+        /// Bundle the application already present in `target/<target>/release`.
+        #[arg(long, conflicts_with = "dev")]
+        prebuilt: bool,
         /// Build a development prerelease for the current workflow run.
         #[arg(long)]
         dev: bool,
@@ -70,6 +79,12 @@ enum Commands {
         /// submission ID in this directory for `release-notarize` instead of `--output`.
         #[arg(long)]
         notarize_dir: Option<PathBuf>,
+    },
+    /// Create updater signatures for the Authenticode-signed Windows installers.
+    SignWindowsUpdates {
+        /// Directory containing the signed installers.
+        #[arg(long)]
+        directory: PathBuf,
     },
     /// Wait for the notarization submitted by `release-build --notarize-dir`, then staple
     /// the disk image and upload it to a GitHub draft release.
@@ -113,7 +128,9 @@ fn main() -> Result<()> {
         Commands::Run { release, .. } | Commands::DevApp { release, .. } => *release,
         Commands::Ci
         | Commands::CreateRelease { .. }
+        | Commands::ReleaseCompileWindows { .. }
         | Commands::ReleaseBuild { .. }
+        | Commands::SignWindowsUpdates { .. }
         | Commands::ReleaseNotarize { .. }
         | Commands::LatestJson { .. }
         | Commands::Version { .. } => false,
@@ -129,7 +146,9 @@ fn main() -> Result<()> {
         } => dev::dev_app(&paths, reinstall, console, release),
         Commands::Ci => run_ci(&paths),
         Commands::CreateRelease { dev } => release::create(&paths, dev),
+        Commands::ReleaseCompileWindows { target } => release::compile_windows(&paths, &target),
         Commands::ReleaseBuild {
+            prebuilt,
             dev,
             version,
             target,
@@ -142,7 +161,11 @@ fn main() -> Result<()> {
             &target,
             &output,
             notarize_dir.as_deref(),
+            prebuilt,
         ),
+        Commands::SignWindowsUpdates { directory } => {
+            release::sign_windows_updates(&paths, &directory)
+        }
         Commands::ReleaseNotarize {
             repository,
             release_id,

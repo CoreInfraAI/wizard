@@ -197,6 +197,76 @@ fn dmg_name(release_name: &str, arch: &str) -> String {
     format!("{release_name}-darwin-{arch}.dmg")
 }
 
+const TAURI_CLI: &str = "wizard-ui/node_modules/@tauri-apps/cli/tauri.js";
+
+fn build_config(dev_version: Option<&semver::Version>) -> String {
+    match dev_version {
+        Some(version) => json!({
+            "version": version.to_string(),
+            "bundle": { "createUpdaterArtifacts": true },
+            "plugins": {
+                "updater": {
+                    "endpoints": [DEV_HUB_ENDPOINT, DEV_ENDPOINT],
+                    "pubkey": DEV_PUBLIC_KEY,
+                },
+            },
+        }),
+        None => json!({
+            "bundle": { "createUpdaterArtifacts": true },
+        }),
+    }
+    .to_string()
+}
+
+// The workflow builds xtask before exposing the signing key. Remove the key
+// from the Tauri build process, including its frontend hook and Rust build.
+// Only the separate bundling process receives the key.
+fn compile_app(paths: &Paths, target: &str, build_config: &str) -> Result<()> {
+    let mut build_command = clean_build_command("node");
+    build_command
+        .arg(TAURI_CLI)
+        .args(["build", "--target", target, "--no-bundle"])
+        .args(["--config", build_config])
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY")
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PATH")
+        .env_remove("TAURI_PRIVATE_KEY")
+        .env_remove("TAURI_PRIVATE_KEY_PASSWORD")
+        .env_remove("TAURI_PRIVATE_KEY_PATH")
+        .current_dir(&paths.wizard);
+    apple::remove_env(&mut build_command);
+    require_success(build_command.status()?, "tauri build")
+}
+
+/// Compiles the stable Windows application so that it can be Authenticode-signed
+/// before `release-build --prebuilt` bundles it.
+pub(crate) fn compile_windows(paths: &Paths, target: &str) -> Result<()> {
+    compile_app(paths, target, &build_config(None))?;
+    let executable = paths
+        .workspace
+        .join("target")
+        .join(target)
+        .join("release")
+        .join("wizard.exe");
+    mark_nsis_bundle(&executable)
+}
+
+/// `tauri bundle` rewrites this marker inside the executable, which would invalidate
+/// a signature made between compiling and bundling. Writing it here leaves the
+/// bundler nothing to change; it then only warns that the marker is missing.
+fn mark_nsis_bundle(executable: &Path) -> Result<()> {
+    const UNKNOWN: &[u8] = b"__TAURI_BUNDLE_TYPE_VAR_UNK";
+    const NSIS: &[u8] = b"__TAURI_BUNDLE_TYPE_VAR_NSS";
+    let mut data =
+        fs::read(executable).with_context(|| format!("failed to read {}", executable.display()))?;
+    let offset = data
+        .windows(UNKNOWN.len())
+        .position(|window| window == UNKNOWN)
+        .with_context(|| format!("no Tauri bundle type marker in {}", executable.display()))?;
+    data[offset..offset + NSIS.len()].copy_from_slice(NSIS);
+    fs::write(executable, data).with_context(|| format!("failed to write {}", executable.display()))
+}
+
 /// Builds and stages release assets using stable, predictable names.
 ///
 /// With `notarize_dir`, signs macOS bundles with Developer ID, submits the disk image
@@ -210,6 +280,7 @@ pub(crate) fn build(
     target: &str,
     output: &Path,
     notarize_dir: Option<&Path>,
+    prebuilt: bool,
 ) -> Result<()> {
     let (platform, arch) = target_names(target)?;
 
@@ -253,26 +324,6 @@ pub(crate) fn build(
         bail!("output directory {} must be empty", output.display());
     }
 
-    // The workflow builds xtask before exposing the signing key. Remove the key
-    // from the Tauri build process, including its frontend hook and Rust build.
-    // Only the separate bundling process receives the key.
-    let build_config = if dev {
-        json!({
-            "version": version.to_string(),
-            "bundle": { "createUpdaterArtifacts": true },
-            "plugins": {
-                "updater": {
-                    "endpoints": [DEV_HUB_ENDPOINT, DEV_ENDPOINT],
-                    "pubkey": DEV_PUBLIC_KEY,
-                },
-            },
-        })
-    } else {
-        json!({
-            "bundle": { "createUpdaterArtifacts": true },
-        })
-    }
-    .to_string();
     // RELEASE_TARGETS: update when adding a release platform.
     let bundles: &[&str] = match platform {
         "darwin" => &["app", "dmg"],
@@ -280,25 +331,14 @@ pub(crate) fn build(
         "windows" => &["nsis"],
         _ => bail!("unsupported release target: {target}"),
     };
-    let tauri_cli = "wizard-ui/node_modules/@tauri-apps/cli/tauri.js";
-    let mut build_command = clean_build_command("node");
-    build_command
-        .arg(tauri_cli)
-        .args(["build", "--target", target, "--no-bundle"])
-        .args(["--config", &build_config])
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY")
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PATH")
-        .env_remove("TAURI_PRIVATE_KEY")
-        .env_remove("TAURI_PRIVATE_KEY_PASSWORD")
-        .env_remove("TAURI_PRIVATE_KEY_PATH")
-        .current_dir(&paths.wizard);
-    apple::remove_env(&mut build_command);
-    require_success(build_command.status()?, "tauri build")?;
+    let build_config = build_config(dev.then_some(&version));
+    if !prebuilt {
+        compile_app(paths, target, &build_config)?;
+    }
 
     let mut bundle_command = clean_build_command("node");
     bundle_command
-        .arg(tauri_cli)
+        .arg(TAURI_CLI)
         .args(["bundle", "--target", target, "--bundles"])
         .args(bundles)
         .args(["--config", &build_config])
@@ -465,6 +505,33 @@ fn verify_macos_app_signature(app: &Path) -> Result<()> {
         .status()
         .context("failed to run codesign")?;
     require_success(status, "codesign verification")
+}
+
+/// Authenticode signing changes the installers, so their updater signatures are
+/// created afterwards.
+pub(crate) fn sign_windows_updates(paths: &Paths, directory: &Path) -> Result<()> {
+    let config: Value = serde_json::from_slice(&fs::read(&paths.tauri_config)?)?;
+    let name = config["productName"]
+        .as_str()
+        .context("tauri.conf.json productName must be a string")?
+        .replace(' ', "-");
+    let public_key = config["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .context("tauri.conf.json updater pubkey must be a string")?;
+    let directory = directory.canonicalize()?;
+    // RELEASE_TARGETS: update when adding a Windows release target.
+    for arch in ["x64", "arm64"] {
+        let installer = directory.join(format!("{name}-windows-{arch}.exe"));
+        let status = Command::new("node")
+            .current_dir(&paths.wizard)
+            .arg(TAURI_CLI)
+            .args(["signer", "sign"])
+            .arg(&installer)
+            .status()?;
+        require_success(status, "tauri signer sign")?;
+        verify_updater_signature(&installer, public_key)?;
+    }
+    Ok(())
 }
 
 fn verify_updater_signature(artifact: &Path, public_key: &str) -> Result<()> {
