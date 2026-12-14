@@ -7,9 +7,7 @@ let applicationVersionRequest: Promise<string> | undefined;
 
 export type UpdateState =
   | { status: "checking" }
-  | { status: "available"; version: string }
   | { status: "downloading"; version: string; received: number; total: number | null }
-  | { status: "ready_to_install"; version: string }
   | { status: "installing"; version: string }
   | { status: "up_to_date" }
   | { status: "failed"; message: string; version?: string | null };

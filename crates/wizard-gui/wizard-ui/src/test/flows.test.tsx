@@ -613,14 +613,12 @@ describe("shared installation flow", () => {
 });
 
 describe("application transitions", () => {
-  it("opens the Wizard updater without starting it, preserves downloads on close and installs only on request", async () => {
+  it("updates Wizard automatically and keeps running when its progress dialog closes", async () => {
     const user = userEvent.setup();
     launch("wizard_update", "/overview");
-    await user.click(await screen.findByRole("button", { name: "Обновить до v1.0.6" }));
+    await user.click(await screen.findByRole("button", { name: "Открыть установку Wizard" }));
     let dialog = await screen.findByRole("dialog", { name: "Обновление Wizard" });
-    expect(environment.calls).not.toContain("request_update");
-    expect(within(dialog).queryByRole("button", { name: "Назад" })).not.toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Скачать обновление" }));
+    expect(within(dialog).queryByRole("button", { name: /Скачать|Установить|Отменить/ })).not.toBeInTheDocument();
     await within(dialog).findByRole("progressbar", { name: "Скачивание Wizard" });
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -628,17 +626,13 @@ describe("application transitions", () => {
     expect(screen.getByRole("region", { name: "Хаб и агенты" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Открыть установку Wizard" }));
     dialog = await screen.findByRole("dialog", { name: "Обновление Wizard" });
-    await user.click(within(dialog).getByRole("button", { name: "Отменить" }));
-    await user.click(await within(dialog).findByRole("button", { name: "Скачать обновление" }));
-    expect(environment.update.value).toMatchObject({ status: "downloading", received: 0 });
     await act(async () => environment.finishDownloads());
-    const install = await within(dialog).findByRole("button", { name: "Установить" });
-    expect(environment.calls).not.toContain("install_update");
-    await user.click(install);
     await within(dialog).findByText("Устанавливается…");
+    expect(environment.update.value.status).toBe("installing");
     expect(document.querySelector(".overview")).toBeInTheDocument();
     await within(dialog).findByRole("button", { name: "Готово" }, { timeout: 2000 });
-    expect(environment.calls).toContain("install_update");
+    for (const command of ["request_update", "install_update", "cancel_update"]) expect(environment.calls).not.toContain(command);
+    expect(environment.calls).not.toContain("retry_update_check");
   });
 
   it("replaces getting started with the overview after the first connection is configured", async () => {

@@ -158,7 +158,9 @@ pub(crate) async fn set_application_setting(
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return Err("Работа в трее и автозапуск пока доступны только на macOS и Windows".into());
     }
+    let activity = crate::updater::activity(&app).await;
     tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
         let guard = lock_state()?;
         update_state_locked(&app, &guard, |settings| {
             set_preference(settings, setting, enabled);

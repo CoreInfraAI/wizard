@@ -9,6 +9,10 @@ rust-version.workspace = true
 readme = false
 publish = false
 
+[features]
+# Native updater fixture only; never enabled by release builds.
+updater-e2e = []
+
 [lib]
 name = "wizard_gui"
 

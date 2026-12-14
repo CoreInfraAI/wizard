@@ -437,6 +437,11 @@ fn start(
     }
 
     tauri::async_runtime::spawn(async move {
+        let _activity = if matches!(operation, Operation::Install) {
+            Some(crate::updater::activity(&app).await)
+        } else {
+            None
+        };
         let result = run(&app, &manager, &mut session, operation, install, cancel).await;
         manager
             .cancel

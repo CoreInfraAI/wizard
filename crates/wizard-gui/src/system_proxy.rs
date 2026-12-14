@@ -253,11 +253,17 @@ fn apply(app: &tauri::AppHandle, enabled: bool, forced: bool) -> Result<()> {
 }
 
 async fn run(app: tauri::AppHandle, enabled: Option<bool>, forced: bool) -> Result<(), String> {
+    let activity = if enabled.is_some() {
+        Some(crate::updater::activity(&app).await)
+    } else {
+        None
+    };
     if let Some(enabled) = enabled {
         log::info!("system proxy operation requested: enabled={enabled}, forced={forced}");
     }
     let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
         let signal = worker_app.state::<RevisionSignal<State>>();
         if enabled.is_some() {
             begin(&signal).inspect_err(|_| {

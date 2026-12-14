@@ -4,7 +4,6 @@ use anyhow::{Context as _, Result, anyhow};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde::Serialize;
-use std::sync::Mutex;
 use std::time::Instant;
 use tauri::Manager as _;
 use tauri::http::{HeaderValue, header::COOKIE};
@@ -12,6 +11,7 @@ use tauri_plugin_updater::{Update, UpdaterExt as _};
 use wizard_core::hub::{HUB_ORIGIN, Url};
 
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(1);
+const UPDATE_RETRY_INTERVAL: Duration = Duration::from_mins(5);
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(2);
 
@@ -24,29 +24,28 @@ pub(crate) enum UpdateState {
         received: u64,
         total: Option<u64>,
     },
-    ReadyToInstall {
-        version: String,
-    },
     Installing {
         version: String,
     },
     UpToDate,
-    Available {
-        version: String,
-    },
     Failed {
         message: String,
         version: Option<String>,
     },
 }
 
-impl UpdateState {
-    fn is_in_progress(&self) -> bool {
-        matches!(
-            self,
-            Self::Downloading { .. } | Self::ReadyToInstall { .. } | Self::Installing { .. }
-        )
-    }
+mod automatic;
+#[cfg(feature = "updater-e2e")]
+pub(crate) mod fixture;
+
+#[derive(Default)]
+pub(crate) struct ActivityGate(Arc<tokio::sync::RwLock<()>>);
+
+/// Keep a file/configuration transaction alive until the automatic restart can proceed.
+pub(crate) async fn activity(app: &tauri::AppHandle) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    Arc::clone(&app.state::<ActivityGate>().0)
+        .read_owned()
+        .await
 }
 
 struct DownloadedUpdate {
@@ -54,11 +53,66 @@ struct DownloadedUpdate {
     bytes: Vec<u8>,
 }
 
-#[derive(Default)]
-struct UpdateJob {
-    generation: u64,
-    task: Option<tauri::async_runtime::JoinHandle<()>>,
-    ready: Option<DownloadedUpdate>,
+struct InstalledUpdate {
+    _activity: tokio::sync::OwnedRwLockWriteGuard<()>,
+    proxy: Option<wizard_proxy_daemon::UpdateGuard>,
+}
+
+pub(crate) fn restart_environment() -> tauri::Env {
+    let mut environment = tauri::Env::default();
+    environment.args_os.retain(|arg| arg != "--minimized");
+    environment
+}
+
+struct NativeBackend {
+    app: tauri::AppHandle,
+    #[cfg(feature = "updater-e2e")]
+    isolated_fixture: bool,
+}
+
+impl NativeBackend {
+    fn new(app: tauri::AppHandle) -> Self {
+        Self {
+            app,
+            #[cfg(feature = "updater-e2e")]
+            isolated_fixture: false,
+        }
+    }
+}
+
+impl automatic::Backend for NativeBackend {
+    type Candidate = Update;
+    type Download = DownloadedUpdate;
+    type Installed = InstalledUpdate;
+
+    async fn check(&self) -> Result<Option<Update>> {
+        find_update(&self.app).await
+    }
+    fn version(candidate: &Update) -> String {
+        candidate.version.clone()
+    }
+    async fn download(
+        &self,
+        candidate: Update,
+        state: &RevisionSignal<UpdateState>,
+    ) -> Result<DownloadedUpdate> {
+        download_update(candidate, state).await
+    }
+    async fn install(&self, download: DownloadedUpdate) -> Result<InstalledUpdate> {
+        let activity = Arc::clone(&self.app.state::<ActivityGate>().0)
+            .write_owned()
+            .await;
+        let manage_proxy = true;
+        #[cfg(feature = "updater-e2e")]
+        let manage_proxy = manage_proxy && !self.isolated_fixture;
+        install_downloaded_update(download, activity, manage_proxy).await
+    }
+    fn restart(&self, _installed: InstalledUpdate) -> Result<()> {
+        // Both lifecycle guards remain held until exit, including on Windows where
+        // the native installer exits the old process and relaunches the new one.
+        log::info!("application update installed; restarting");
+        self.app.restart();
+    }
 }
 
 /// The updater's configured endpoints, tried in order. Hub's endpoint also receives the session
@@ -104,24 +158,57 @@ impl UpdateSources {
 }
 
 pub(crate) fn start(app: tauri::AppHandle, first_run: bool) -> Result<()> {
-    let sources = UpdateSources::from_config(&app, first_run)?;
+    start_backend(NativeBackend::new(app), first_run)
+}
+
+fn start_backend(backend: NativeBackend, first_run: bool) -> Result<()> {
+    let sources = UpdateSources::from_config(&backend.app, first_run)?;
     let disabled = sources.endpoints.is_empty();
-    app.manage(sources);
-    app.manage(Mutex::new(UpdateJob::default()));
+    backend.app.manage(sources);
+    backend.app.manage(automatic::Coordinator::default());
     if disabled {
         log::info!("application updates disabled: no endpoints configured");
-        app.state::<Arc<RevisionSignal<UpdateState>>>()
+        backend
+            .app
+            .state::<Arc<RevisionSignal<UpdateState>>>()
             .notify(UpdateState::UpToDate);
         return Ok(());
     }
-    let state = Arc::clone(&app.state::<Arc<RevisionSignal<UpdateState>>>());
     tauri::async_runtime::spawn(async move {
         loop {
-            check_in_background(&app, &state).await;
-            tokio::time::sleep(UPDATE_CHECK_INTERVAL).await;
+            run_cycle(&backend).await;
+            let failed = matches!(
+                backend
+                    .app
+                    .state::<Arc<RevisionSignal<UpdateState>>>()
+                    .current()
+                    .state,
+                UpdateState::Failed { .. }
+            );
+            let interval = if failed {
+                UPDATE_RETRY_INTERVAL
+            } else {
+                UPDATE_CHECK_INTERVAL
+            };
+            #[cfg(feature = "updater-e2e")]
+            let interval = if backend.isolated_fixture {
+                Duration::from_millis(250)
+            } else {
+                interval
+            };
+            tokio::time::sleep(interval).await;
         }
     });
     Ok(())
+}
+
+async fn run_cycle(backend: &NativeBackend) {
+    let state = backend.app.state::<Arc<RevisionSignal<UpdateState>>>();
+    backend
+        .app
+        .state::<automatic::Coordinator>()
+        .run(backend, &state)
+        .await;
 }
 
 #[tauri::command]
@@ -136,228 +223,84 @@ pub(crate) async fn get_update_state(
 }
 
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects application handles by value"
-)]
-pub(crate) fn request_update(app: tauri::AppHandle) -> Result<(), String> {
-    let state = Arc::clone(&app.state::<Arc<RevisionSignal<UpdateState>>>());
-    let manager = app.state::<Mutex<UpdateJob>>();
-    let mut job = manager.lock().map_err(|_| "Обновление недоступно")?;
-    let (UpdateState::Available { version }
-    | UpdateState::Failed {
-        version: Some(version),
-        ..
-    }) = state.current().state
-    else {
-        return Ok(());
-    };
-    job.generation = job.generation.wrapping_add(1);
-    let generation = job.generation;
-    state.notify(UpdateState::Downloading {
-        version: version.clone(),
-        received: 0,
-        total: None,
-    });
-    let application = app.clone();
-    job.task = Some(tauri::async_runtime::spawn(async move {
-        let result = download_update(&application, &state, generation).await;
-        let manager = application.state::<Mutex<UpdateJob>>();
-        let Ok(mut job) = manager.lock() else {
-            return;
-        };
-        if job.generation != generation {
-            return;
-        }
-        job.task = None;
-        match result {
-            Ok(Some(download)) => {
-                let version = download.update.version.clone();
-                job.ready = Some(download);
-                state.notify(UpdateState::ReadyToInstall { version });
-            }
-            Ok(None) => {
-                state.notify(UpdateState::UpToDate);
-            }
-            Err(error) => {
-                log::error!("application update download failed: {error:#}");
-                state.notify(UpdateState::Failed {
-                    message: format!("{error:#}"),
-                    version: Some(version),
-                });
-            }
-        }
-    }));
-    Ok(())
-}
-
-#[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects application handles by value"
-)]
-pub(crate) fn cancel_update<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
-    let state = app.state::<Arc<RevisionSignal<UpdateState>>>();
-    let manager = app.state::<Mutex<UpdateJob>>();
-    let mut job = manager.lock().map_err(|_| "Обновление недоступно")?;
-    let (UpdateState::Downloading { version, .. } | UpdateState::ReadyToInstall { version }) =
-        state.current().state
-    else {
-        return Ok(());
-    };
-    job.generation = job.generation.wrapping_add(1);
-    if let Some(task) = job.task.take() {
-        task.abort();
-    }
-    job.ready = None;
-    state.notify(UpdateState::Available { version });
-    Ok(())
-}
-
-#[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects application handles by value"
-)]
-pub(crate) fn install_update(app: tauri::AppHandle) -> Result<(), String> {
-    let state = Arc::clone(&app.state::<Arc<RevisionSignal<UpdateState>>>());
-    let manager = app.state::<Mutex<UpdateJob>>();
-    let mut job = manager.lock().map_err(|_| "Обновление недоступно")?;
-    if !matches!(state.current().state, UpdateState::ReadyToInstall { .. }) {
-        return Ok(());
-    }
-    let download = job.ready.take().ok_or("Сначала скачайте обновление")?;
-    let version = download.update.version.clone();
-    state.notify(UpdateState::Installing {
-        version: version.clone(),
-    });
-    let application = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = install_downloaded_update(&application, download).await {
-            log::error!("application update installation failed: {error:#}");
-            state.notify(UpdateState::Failed {
-                message: format!("{error:#}"),
-                version: Some(version),
-            });
-        }
-    });
-    Ok(())
-}
-
-#[tauri::command]
 pub(crate) fn retry_update_check(app: tauri::AppHandle) {
-    let state = Arc::clone(&app.state::<Arc<RevisionSignal<UpdateState>>>());
     if !matches!(
-        state.current().state,
-        UpdateState::Failed { version: None, .. }
+        app.state::<Arc<RevisionSignal<UpdateState>>>()
+            .current()
+            .state,
+        UpdateState::Failed { .. }
     ) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        check_in_background(&app, &state).await;
+        run_cycle(&NativeBackend::new(app)).await;
     });
 }
 
 async fn download_update(
-    app: &tauri::AppHandle,
+    mut update: Update,
     state: &RevisionSignal<UpdateState>,
-    generation: u64,
-) -> Result<Option<DownloadedUpdate>> {
-    let Some(mut update) = find_update(app).await? else {
-        return Ok(None);
-    };
+) -> Result<DownloadedUpdate> {
     update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
-
     log::info!("downloading application update {}", update.version);
     let mut received = 0;
     let bytes = update
         .download(
             |chunk, total| {
                 received += chunk as u64;
-                let manager = app.state::<Mutex<UpdateJob>>();
-                let Ok(job) = manager.lock() else {
-                    return;
-                };
-                if job.generation == generation {
-                    state.notify(UpdateState::Downloading {
-                        version: update.version.clone(),
-                        received,
-                        total,
-                    });
-                }
+                state.notify(UpdateState::Downloading {
+                    version: update.version.clone(),
+                    received,
+                    total,
+                });
             },
             || {},
         )
         .await
-        .context("Не удалось скачать обновление")?;
-    Ok(Some(DownloadedUpdate { update, bytes }))
+        .context("Не удалось скачать и проверить обновление")?;
+    Ok(DownloadedUpdate { update, bytes })
 }
 
 async fn install_downloaded_update(
-    app: &tauri::AppHandle,
     download: DownloadedUpdate,
-) -> Result<()> {
+    activity: tokio::sync::OwnedRwLockWriteGuard<()>,
+    manage_proxy: bool,
+) -> Result<InstalledUpdate> {
     let DownloadedUpdate { update, bytes } = download;
-    // download() verifies the update signature before service removal begins.
-    let update_guard = wizard_proxy_daemon::prepare_update()
-        .await
-        .context("Не удалось подготовить прокси к обновлению; установка отменена")?;
-
-    let (update_guard, installation) = tauri::async_runtime::spawn_blocking(move || {
-        // Keep lifecycle locked even if the awaiting task is cancelled while the
-        // blocking installer runs. Catch installer panics so recovery retains the guard.
+    // The isolated native CI fixture has no proxy service. Production always manages it.
+    let proxy = if manage_proxy {
+        Some(
+            wizard_proxy_daemon::prepare_update()
+                .await
+                .context("Не удалось подготовить прокси к обновлению; установка отменена")?,
+        )
+    } else {
+        None
+    };
+    let installed = InstalledUpdate {
+        _activity: activity,
+        proxy,
+    };
+    let (installed, installation) = tauri::async_runtime::spawn_blocking(move || {
         let installation =
             std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| update.install(bytes)))
-                .map_err(|_| anyhow::anyhow!("Задача установки обновления завершилась с panic"))
+                .map_err(|_| anyhow!("Задача установки обновления завершилась с panic"))
                 .and_then(|result| result.context("Не удалось установить обновление"));
-        (update_guard, installation)
+        (installed, installation)
     })
     .await
     .context("Не удалось выполнить задачу установки обновления")?;
-
     if let Err(error) = installation {
-        if let Err(recovery) = update_guard.restore_after_failure().await {
+        if let Some(proxy) = installed.proxy
+            && let Err(recovery) = proxy.restore_after_failure().await
+        {
             return Err(error.context(format!(
                 "Также не удалось восстановить сервис прокси: {recovery}"
             )));
         }
         return Err(error);
     }
-
-    // Keep update_guard until process restart; queued lifecycle calls must not
-    // start a daemon from the new bundle while the old GUI is still running.
-    log::info!("application update installed; restarting");
-    app.restart();
-}
-
-async fn check_in_background(app: &tauri::AppHandle, state: &RevisionSignal<UpdateState>) {
-    if state.current().state.is_in_progress() {
-        return;
-    }
-    log::info!("checking for application updates in background");
-    let next = match find_update(app).await {
-        Ok(Some(update)) => {
-            log::info!("application update {} is available", update.version);
-            UpdateState::Available {
-                version: update.version,
-            }
-        }
-        Ok(None) => UpdateState::UpToDate,
-        Err(error) => {
-            log::error!("background update check failed: {error:#}");
-            UpdateState::Failed {
-                message: "Не удалось проверить обновления. Повторим автоматически.".into(),
-                version: None,
-            }
-        }
-    };
-    // Do not overwrite an installation request accepted during the network check.
-    state.update(|current| {
-        if current.is_in_progress() || current == &next {
-            return None;
-        }
-        Some(next)
-    });
+    Ok(installed)
 }
 
 async fn find_update(app: &tauri::AppHandle) -> Result<Option<Update>> {
@@ -459,72 +402,37 @@ async fn check(
 mod tests {
     use super::*;
     use crate::ipc_test;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tauri::test::{mock_builder, mock_context, noop_assets};
 
-    #[test]
-    fn ipc_cancel_stops_the_native_task_and_restores_the_available_version() {
-        struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
-        impl Drop for OnDrop {
-            fn drop(&mut self) {
-                if let Some(sender) = self.0.take() {
-                    sender.send(()).ok();
-                }
-            }
-        }
-
-        let signal = Arc::new(RevisionSignal::new(UpdateState::Downloading {
-            version: "9.9.9".into(),
-            received: 1024,
-            total: Some(4096),
-        }));
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (stopped, stopped_rx) = tokio::sync::oneshot::channel();
-        let task = tauri::async_runtime::spawn(async move {
-            let _on_drop = OnDrop(Some(stopped));
-            started.send(()).expect("task started");
-            core::future::pending::<()>().await;
-        });
-        tauri::async_runtime::block_on(started_rx).expect("download task running");
-        let app = mock_builder()
-            .manage(Arc::clone(&signal))
-            .manage(Mutex::new(UpdateJob {
-                generation: 7,
-                task: Some(task),
-                ready: None,
-            }))
-            .invoke_handler(tauri::generate_handler![get_update_state, cancel_update])
-            .build(mock_context(noop_assets()))
-            .expect("test app");
-        let window = ipc_test::window(&app);
-        assert_eq!(
-            ipc_test::invoke(&window, "cancel_update", json!({})),
-            Ok(Value::Null)
-        );
-        assert_eq!(
-            ipc_test::invoke(&window, "get_update_state", json!({ "lastRevision": null })),
-            Ok(json!({ "revision": 1, "status": "available", "version": "9.9.9" }))
-        );
-        tauri::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), stopped_rx)
+    #[tokio::test]
+    async fn installation_waits_for_active_work_and_blocks_new_work_until_restart() {
+        let gate = ActivityGate::default();
+        let activity = Arc::clone(&gate.0).read_owned().await;
+        let installation = Arc::clone(&gate.0).write_owned();
+        tokio::pin!(installation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut installation)
                 .await
-                .expect("cancel drops the running download")
-                .expect("download dropped");
-        });
-        let manager = app.state::<Mutex<UpdateJob>>();
-        let job = manager.lock().expect("job lock");
-        assert_eq!(job.generation, 8);
-        assert!(job.task.is_none());
-        assert!(job.ready.is_none());
+                .is_err()
+        );
+        // A queued installation must also prevent new work from overtaking it.
+        assert!(gate.0.try_read().is_err());
+        drop(activity);
+        let installed = tokio::time::timeout(Duration::from_secs(1), installation)
+            .await
+            .expect("installation can proceed");
+        assert!(gate.0.try_read().is_err());
+        drop(installed);
+        assert!(gate.0.try_read().is_ok());
     }
 
     #[test]
-    fn ipc_observation_waits_for_a_new_revision_and_installation_cannot_be_cancelled() {
+    fn ipc_observation_waits_for_an_automatic_installation() {
         let signal = Arc::new(RevisionSignal::new(UpdateState::Checking));
         let app = mock_builder()
             .manage(Arc::clone(&signal))
-            .manage(Mutex::new(UpdateJob::default()))
-            .invoke_handler(tauri::generate_handler![get_update_state, cancel_update])
+            .invoke_handler(tauri::generate_handler![get_update_state])
             .build(mock_context(noop_assets()))
             .expect("test app");
         let window = ipc_test::window(&app);
@@ -536,18 +444,9 @@ mod tests {
             });
         });
         assert_eq!(
-            ipc_test::invoke(&window, "get_update_state", json!({ "lastRevision": 0 })),
-            Ok(json!({ "revision": 1, "status": "installing", "version": "9.9.9" }))
+            ipc_test::invoke(&window, "get_update_state", json!({"lastRevision":0})),
+            Ok(json!({"revision":1,"status":"installing","version":"9.9.9"}))
         );
-        assert_eq!(
-            ipc_test::invoke(&window, "cancel_update", json!({})),
-            Ok(Value::Null)
-        );
-        assert!(matches!(
-            signal.current().state,
-            UpdateState::Installing { .. }
-        ));
-        assert_eq!(signal.current().revision, 1);
     }
 
     #[test]

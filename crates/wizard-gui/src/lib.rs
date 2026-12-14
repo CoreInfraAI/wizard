@@ -25,6 +25,8 @@ mod system_proxy;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
 mod updater;
+#[cfg(feature = "updater-e2e")]
+pub use updater::fixture::run as run_updater_fixture;
 
 const MAIN_WINDOW_NAME: &str = "main";
 static MAIN_WINDOW_LOCK: Mutex<()> = Mutex::new(());
@@ -49,8 +51,7 @@ pub fn run_application() -> Result<()> {
     let minimized = std::env::args_os().skip(1).any(|arg| arg == "--minimized");
     // Only the initial autostart is minimized. Tauri restart and the Windows
     // updater both use this saved argument list, not the live process arguments.
-    let mut restart_env = tauri::Env::default();
-    restart_env.args_os.retain(|arg| arg != "--minimized");
+    let restart_env = updater::restart_environment();
 
     let app = tauri::Builder::default()
         .manage(restart_env)
@@ -89,6 +90,7 @@ pub fn run_application() -> Result<()> {
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::ActivityGate::default())
         .manage(desktop_install::InstallManagers::default())
         .manage(proxy::ProxyState::default())
         .manage(media::State::default())
@@ -125,9 +127,6 @@ pub fn run_application() -> Result<()> {
             logs::open_logs,
             logs::read_logs,
             updater::get_update_state,
-            updater::request_update,
-            updater::cancel_update,
-            updater::install_update,
             updater::retry_update_check,
             hub_auth::get_hub_account_state,
             hub_auth::get_hub_summary,
