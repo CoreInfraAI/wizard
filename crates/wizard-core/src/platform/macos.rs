@@ -27,6 +27,26 @@ pub(crate) fn app_is_running(bundle_id: &str) -> bool {
     })
 }
 
+/// PID plus launch time distinguishes restarts, including PID reuse and Wizard restarts.
+pub(crate) fn app_instances(bundle_id: &str) -> Result<Vec<String>> {
+    autoreleasepool(|_| {
+        let bundle_id = NSString::from_str(bundle_id);
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id)
+            .iter()
+            .map(|application| {
+                let launched = application
+                    .launchDate()
+                    .context("Application launch time unavailable")?;
+                Ok(format!(
+                    "{}:{}",
+                    application.processIdentifier(),
+                    launched.timeIntervalSince1970().to_bits()
+                ))
+            })
+            .collect()
+    })
+}
+
 /// Bundle locations of the running instances.
 pub(crate) fn running_app_paths(bundle_id: &str) -> Vec<PathBuf> {
     autoreleasepool(|_| {
@@ -106,5 +126,10 @@ mod tests {
         let bundle_id = format!("ai.coreinfra.wizard.test.{}", uuid::Uuid::new_v4());
 
         assert!(!app_is_running(&bundle_id));
+        assert!(
+            app_instances(&bundle_id)
+                .expect("application identities")
+                .is_empty()
+        );
     }
 }

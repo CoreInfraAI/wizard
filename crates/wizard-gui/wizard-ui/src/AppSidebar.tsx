@@ -31,14 +31,18 @@ import { type HubAccountControl, HubAccountMenu } from "./settings/HubAccount";
 import type { UpdateObservation } from "./updates/update";
 import { UpdateItem } from "./updates/UpdateItem";
 import { SidebarDownloads } from "./SidebarDownloads";
+import { agentNeedsRestart, type AgentStates } from "./agents/agents_state";
+import { configurationUpdatedNotice, restartRequiredLabel } from "./agents/AgentRestartNotice";
 
 export function AppSidebar({
   page,
+  agents,
   account,
   update,
   onUpdate,
 }: {
   page: AppPageId;
+  agents?: AgentStates;
   account: HubAccountControl;
   update: UpdateObservation;
   onUpdate: () => void;
@@ -51,15 +55,26 @@ export function AppSidebar({
     label: string,
     Icon: ComponentType<ComponentPropsWithoutRef<"svg">>,
   ) {
+    const restartRequired = agentNeedsRestart(agents?.[id]);
     return (
       <SidebarItem
         href={`#${agentPaths[id]}`}
         current={page === id}
         aria-current={page === id ? "page" : undefined}
+        title={restartRequired ? configurationUpdatedNotice : undefined}
+        aria-label={restartRequired ? `${label}: ${configurationUpdatedNotice}` : undefined}
         onClick={close}
       >
         <Icon />
-        <SidebarLabel>{label}</SidebarLabel>
+        <SidebarLabel className="min-w-0">
+          <span className="block truncate">{label}</span>
+          {restartRequired && (
+            <span className="mt-0.5 flex items-center gap-1.5 text-xs/4 font-normal text-amber-700 dark:text-amber-400">
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+              {restartRequiredLabel}
+            </span>
+          )}
+        </SidebarLabel>
       </SidebarItem>
     );
   }

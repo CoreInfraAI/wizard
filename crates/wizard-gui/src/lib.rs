@@ -90,7 +90,6 @@ pub fn run_application() -> Result<()> {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(desktop_install::InstallManagers::default())
-        .manage(claude_models::CatalogState::new(None))
         .manage(proxy::ProxyState::default())
         .manage(media::State::default())
         // Proxy startup can sign out a rejected session, which clears the token list.

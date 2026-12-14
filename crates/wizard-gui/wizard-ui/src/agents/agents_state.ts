@@ -119,7 +119,7 @@ export type ClaudeDesktop = {
   // CoreInfra token from the agent's configuration. Secret: never log or persist it.
   token: string | null;
   configuration_needs_apply: boolean;
-  models_update_available: boolean;
+  restart_required: boolean;
   media_needs_apply: boolean;
 };
 
@@ -146,6 +146,10 @@ export type AgentStates = {
   opencode: AgentDetection<OpenCode>;
   pi: AgentDetection<Pi>;
 };
+
+export function agentNeedsRestart(detection?: AgentStates[AgentId]) {
+  return detection?.status === "found" && "restart_required" in detection.data && detection.data.restart_required;
+}
 
 // Codex can be found through its CLI while desktop detection fails, or vice versa.
 export function hasAgentDetectionError(detection: AgentStates[AgentId]) {

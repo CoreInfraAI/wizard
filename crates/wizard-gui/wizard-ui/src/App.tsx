@@ -65,7 +65,7 @@ function App() {
       <SidebarLayout
         fill={page === "overview"}
         navbar={null}
-        sidebar={<AppSidebar page={page} account={account} update={update} onUpdate={() => setUpdateOpen(true)} />}
+        sidebar={<AppSidebar page={page} agents={agents.status === "ready" ? agents.data : undefined} account={account} update={update} onUpdate={() => setUpdateOpen(true)} />}
       >
         {page === "overview" ? (
           <Overview account={account} agents={agents} />

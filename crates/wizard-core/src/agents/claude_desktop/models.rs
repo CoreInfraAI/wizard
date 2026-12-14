@@ -4,8 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
-use super::{AgentToken, RoutingMode, applied_id, config_library, json, read_profile};
-use crate::prepared_plan::PreparedAgent;
+use super::{
+    AgentToken, RoutingMode, applied_id, config_library, credential, json, read_profile, restart,
+};
+use crate::{
+    agents::desktop_install,
+    config_files::changes::FileChange,
+    prepared_plan::{PreparedAgent, PreparedPlan, PreparedStep},
+};
 
 const MODELS_URL: &str = "https://hub.coreinfra.ai/claude-desktop/config";
 // Hub's stable Claude Desktop alias for DeepSeek V4.1 Flash.
@@ -39,49 +45,88 @@ enum Effort {
     Max,
 }
 
-/// In-memory catalog scoped to the active profile's key. Never serialize or log it.
+/// In-memory catalog scoped to the active profile and key. Never serialize or log it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ModelCatalog {
+    pub(super) profile_id: String,
     pub(super) token: AgentToken,
     pub(super) models: Models,
 }
 
 impl ModelCatalog {
     /// Fetch the catalog for the active Hub profile.
-    /// Failed requests leave the caller's previous catalog usable.
+    /// Failed requests leave the local configuration unchanged.
     pub async fn fetch_current() -> Result<Option<Self>> {
-        let token = {
+        let current = {
             let _guard = PreparedAgent::ClaudeDesktop.lock()?;
-            let (mode, token, _) = read_profile(&config_library()?)?;
+            let dir = config_library()?;
+            let (mode, token, _) = read_profile(&dir)?;
             if mode != RoutingMode::Hub {
                 return Ok(None);
             }
-            token
+            let meta = json::read(&dir.join("_meta.json"))?;
+            applied_id(&meta)?
+                .zip(token)
+                .map(|(id, token)| (id.to_owned(), token))
         };
-        let Some(token) = token else {
+        let Some((profile_id, token)) = current else {
             return Ok(None);
         };
         let models = Models::fetch(&token.clone().into_secret()).await?;
-        Ok(Some(Self { token, models }))
+        Ok(Some(Self {
+            profile_id,
+            token,
+            models,
+        }))
     }
 
-    pub(super) fn update_available(&self, dir: &Path, token: &AgentToken) -> Result<bool> {
-        if &self.token != token {
-            return Ok(false);
-        }
-        let _guard = PreparedAgent::ClaudeDesktop.lock()?;
-        let (mode, current_token, _) = read_profile(dir)?;
-        if mode != RoutingMode::Hub || current_token.as_ref() != Some(token) {
-            return Ok(false);
-        }
-        let meta = json::read(&dir.join("_meta.json"))?;
-        let Some(id) = applied_id(&meta)? else {
-            return Ok(false);
+    /// Apply only model metadata. Never close or restart the agent in a background task.
+    pub fn apply_current(&self) -> Result<bool> {
+        let plan = {
+            let _guard = PreparedAgent::ClaudeDesktop.lock()?;
+            self.prepare_at(&config_library()?, desktop_install::claude_instances)?
         };
-        let profile = json::read(&dir.join(format!("{id}.json")))?;
+        let Some(plan) = plan else { return Ok(false) };
+        // Applying reacquires the lock and verifies all profile/context snapshots.
+        plan.apply()?;
+        Ok(true)
+    }
+
+    pub(super) fn prepare_at(
+        &self,
+        dir: &Path,
+        instances: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<Option<PreparedPlan>> {
+        let meta = FileChange::read(dir.join("_meta.json"))?;
+        let metadata = json::parse(&meta.after)?;
+        if applied_id(&metadata)? != Some(self.profile_id.as_str()) {
+            return Ok(None);
+        }
+        let preferences = FileChange::read(dir.with_file_name("claude_desktop_config.json"))?;
+        let mut profile = FileChange::read(dir.join(format!("{}.json", self.profile_id)))?;
+        let credential = FileChange::read(credential::path(dir, &self.profile_id)?)?;
+        let (mode, current_token, _) = read_profile(dir)?;
+        if mode != RoutingMode::Hub || current_token.as_ref() != Some(&self.token) {
+            return Ok(None);
+        }
         // Compare only supported metadata, keeping Wizard's default-model ordering.
-        let current = Models::from_value(&profile["inferenceModels"]);
-        Ok(serde_json::to_value(current)? != self.models.value()?)
+        let current = Models::from_value(&json::parse(&profile.after)?["inferenceModels"]);
+        let models = self.models.value()?;
+        if serde_json::to_value(current)? == models {
+            return Ok(None);
+        }
+        json::update(&mut profile.after, |profile| {
+            profile["inferenceModels"] = models.clone();
+            Ok(())
+        })?;
+        let notice = restart::prepare(dir, &self.profile_id, &self.token, &profile, instances()?)?;
+        // The notice is persisted first; it is only visible if the model write succeeds.
+        // Context snapshots also make backups independently restorable.
+        let steps = [meta, preferences, credential, notice, profile]
+            .into_iter()
+            .map(|change| PreparedStep::ChangeFile { change })
+            .collect();
+        Ok(Some(PreparedPlan::new(PreparedAgent::ClaudeDesktop, steps)))
     }
 }
 
