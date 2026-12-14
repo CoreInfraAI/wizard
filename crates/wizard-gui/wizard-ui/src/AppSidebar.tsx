@@ -16,6 +16,7 @@ import {
   PiIcon,
 } from "./components/BrandIcons";
 import { Button } from "./components/catalyst/button";
+import { Badge } from "./components/catalyst/badge";
 import {
   Sidebar,
   SidebarBody,
@@ -31,8 +32,8 @@ import { type HubAccountControl, HubAccountMenu } from "./settings/HubAccount";
 import type { UpdateObservation } from "./updates/update";
 import { UpdateItem } from "./updates/UpdateItem";
 import { SidebarDownloads } from "./SidebarDownloads";
-import { agentNeedsRestart, type AgentStates } from "./agents/agents_state";
-import { configurationUpdatedNotice, restartRequiredLabel } from "./agents/AgentRestartNotice";
+import type { AgentStates } from "./agents/agents_state";
+import { getAgentStatus } from "./agents/agent_status";
 
 export function AppSidebar({
   page,
@@ -55,23 +56,24 @@ export function AppSidebar({
     label: string,
     Icon: ComponentType<ComponentPropsWithoutRef<"svg">>,
   ) {
-    const restartRequired = agentNeedsRestart(agents?.[id]);
+    const status = agents && getAgentStatus(agents[id]);
+    const action = status?.actionRequired ? status : undefined;
     return (
       <SidebarItem
         href={`#${agentPaths[id]}`}
         current={page === id}
         aria-current={page === id ? "page" : undefined}
-        title={restartRequired ? configurationUpdatedNotice : undefined}
-        aria-label={restartRequired ? `${label}: ${configurationUpdatedNotice}` : undefined}
+        title={action?.title}
+        aria-label={action ? `${label}: ${action.title ?? action.label}` : undefined}
         onClick={close}
       >
         <Icon />
         <SidebarLabel className="min-w-0">
           <span className="block truncate">{label}</span>
-          {restartRequired && (
-            <span className="mt-0.5 block text-xs/4 font-normal text-amber-700 dark:text-amber-400">
-              {restartRequiredLabel}
-            </span>
+          {action && (
+            <Badge className="mt-1" color={action.color}>
+              {action.label}
+            </Badge>
           )}
         </SidebarLabel>
       </SidebarItem>

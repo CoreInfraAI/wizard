@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { agentNeedsRestart, hasAgentDetectionError, type AgentId, type useAgentState } from "../agents/agents_state";
-import { configurationUpdatedNotice, restartRequiredLabel } from "../agents/AgentRestartNotice";
+import { hasAgentDetectionError, type AgentId, type useAgentState } from "../agents/agents_state";
+import { getAgentStatus } from "../agents/agent_status";
 import { AgentConnectionPanel } from "../agents/AgentConnectionPanel";
 import { agentPageNames, agentPaths } from "../agents/navigation";
-import { currentModeLabels } from "../agents/AgentConfiguration";
 import { DesktopVersion } from "../agents/DesktopInstall";
 import { Button } from "../components/catalyst/button";
 import { Badge, BadgeButton } from "../components/catalyst/badge";
@@ -49,13 +48,8 @@ export function OverviewAgents({ account, agents }: {
               const detection = agents.data[id];
               const found = detection.status === "found";
               const error = hasAgentDetectionError(detection);
-              const restartRequired = agentNeedsRestart(detection);
-              const needsApply = found && (("proxy_needs_apply" in detection.data && detection.data.proxy_needs_apply) ||
-                ("configuration_needs_apply" in detection.data && detection.data.configuration_needs_apply) ||
-                ("media_needs_apply" in detection.data && detection.data.media_needs_apply));
               const name = agentPageNames[id];
-              const status = error ? "Не удалось проверить" : !found ? "Не установлен"
-                : restartRequired ? restartRequiredLabel : needsApply ? "Требует настройки" : currentModeLabels[detection.data.routing_mode];
+              const status = getAgentStatus(detection);
               const desktop = id === "claude_desktop" ? "claude" : id === "codex" ? "chatgpt" : undefined;
               const versionDetection = id === "codex" && agents.data.codex.status === "found"
                 ? agents.data.codex.data.desktop : detection;
@@ -68,8 +62,8 @@ export function OverviewAgents({ account, agents }: {
                     <div className="min-w-0">
                       <a className="overview-agent-name" href={`#${agentPaths[id]}`}>{name}</a>
                       <div className="mt-1">
-                        {found ? <BadgeButton data-agent-status={id} title={restartRequired ? configurationUpdatedNotice : undefined} color={error || needsApply || restartRequired ? "amber" : detection.data.routing_mode !== "disabled" ? "green" : "zinc"} onClick={() => openAgent(id)} aria-label={`Настройки подключения ${name}: ${status}`}>{status}</BadgeButton>
-                          : <Badge color={error ? "amber" : "zinc"}>{status}</Badge>}
+                        {found ? <BadgeButton data-agent-status={id} title={status.title} color={status.color} onClick={() => openAgent(id)} aria-label={`Настройки подключения ${name}: ${status.label}`}>{status.label}</BadgeButton>
+                          : <Badge color={status.color}>{status.label}</Badge>}
                       </div>
                     </div>
                   </div>

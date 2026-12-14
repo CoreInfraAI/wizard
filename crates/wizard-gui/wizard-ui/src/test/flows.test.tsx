@@ -836,6 +836,50 @@ describe("application transitions", () => {
     expect(environment.calls).not.toContain("apply_agent_plan");
   });
 
+  it("keeps actionable statuses consistent with management and hides routine statuses in navigation", async () => {
+    const user = userEvent.setup();
+    launch("all_agents", "/overview");
+    await screen.findByRole("button", { name: "Панель управления" });
+    const navigation = screen.getByRole("navigation", { name: "CoreInfra Wizard" });
+    const original = environment.agents.value;
+    const { claude_desktop: desktop, codex, claude } = original;
+    if (desktop.status !== "found" || codex.status !== "found" || claude.status !== "found") {
+      throw new Error("Missing fixture agents");
+    }
+    await act(async () => environment.agents.publish({
+      ...original,
+      claude_desktop: { ...desktop, data: { ...desktop.data, restart_required: true, configuration_needs_apply: true } },
+      codex: { ...codex, data: { ...codex.data, proxy_needs_apply: true } },
+      claude: { ...claude, data: { ...claude.data, media_needs_apply: true } },
+      opencode: { status: "error", data: "Не удалось прочитать конфигурацию" },
+      pi: { status: "not_found" },
+    }));
+    const desktopLink = within(navigation).getByRole("link", { name: /^Claude Desktop:/ });
+    expect(within(desktopLink).getByText("Требуется перезапуск")).toBeVisible();
+    expect(within(desktopLink).queryByText("Требует настройки")).not.toBeInTheDocument();
+    for (const name of ["ChatGPT / Codex", "Claude Code"]) {
+      expect(within(navigation).getByRole("link", { name: `${name}: Требует настройки` })).toBeVisible();
+    }
+    expect(within(navigation).getByRole("link", { name: "OpenCode: Не удалось проверить" })).toBeVisible();
+    expect(within(navigation).queryByText("Не установлен")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Панель управления" }));
+    const management = await screen.findByRole("dialog", { name: "Управление агентами" });
+    for (const [name, status] of [["Claude Desktop", "Требуется перезапуск"], ["ChatGPT / Codex", "Требует настройки"], ["Claude Code", "Требует настройки"]]) {
+      expect(within(management).getByRole("button", { name: `Настройки подключения ${name}: ${status}` })).toBeVisible();
+    }
+    expect(within(management).getByText("Не удалось проверить")).toBeVisible();
+    expect(within(management).getByText("Не установлен")).toBeVisible();
+    await user.click(within(management).getByRole("button", { name: "Закрыть" }));
+    await act(async () => environment.agents.publish({
+      ...original,
+      codex: { ...codex, data: { ...codex.data, routing_mode: "disabled" } },
+      pi: { status: "not_found" },
+    }));
+    await waitFor(() => expect(within(navigation).getByRole("link", { name: "Claude Desktop" })).toBeVisible());
+    expect(within(navigation).queryByText(/Требуется перезапуск|Требует настройки|Не удалось проверить|Не установлен|Без CoreInfra|CoreInfra AI Hub/)).not.toBeInTheDocument();
+  });
+
   it("opens the selected hub's payment page and removes the prompt after topping up", async () => {
     const user = userEvent.setup();
     launch("balance_empty", "/overview");
