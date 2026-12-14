@@ -30,6 +30,7 @@ import {
   Label,
 } from "../components/catalyst/fieldset";
 import { ActionBar, Panel } from "../components/ui/Layout";
+import { StateNotice } from "../components/ui/StateNotice";
 import { Radio, RadioField, RadioGroup } from "../components/catalyst/radio";
 import { Text } from "../components/catalyst/text";
 import { ErrorText } from "../components/ErrorText";
@@ -265,6 +266,7 @@ export function RoutingFieldset<M extends string>({
   actionsClassName = "",
   editing = false,
   needsApply = false,
+  modelsUpdateAvailable = false,
   mediaNeedsApply = false,
 }: {
   agent: AgentId;
@@ -282,6 +284,7 @@ export function RoutingFieldset<M extends string>({
   actionsClassName?: string;
   editing?: boolean;
   needsApply?: boolean;
+  modelsUpdateAvailable?: boolean;
   mediaNeedsApply?: boolean;
 }) {
   const [draft, setDraft] = useState<M | undefined>(initialMode);
@@ -299,8 +302,9 @@ export function RoutingFieldset<M extends string>({
   const showMedia = agent === "codex" || agent === "claude" || agent === "claude_desktop";
   const media = useMediaConnection(agent, showMedia);
   const mediaChanged = showMedia && !!media.status && (media.needsApply || mediaNeedsApply);
+  const modelUpdates = selected === "hub" && modelsUpdateAvailable;
   const routingChanged =
-    selected !== mode || (enabled && (needsApply || tokenChanged));
+    selected !== mode || (enabled && (needsApply || tokenChanged || modelUpdates));
   const prepareRouting = routingChanged || (!editing && (enabled || agent !== "claude_desktop"));
   const systemProxy = useSystemProxy();
   const [proxyPrompt, setProxyPrompt] = useState(false);
@@ -361,6 +365,7 @@ export function RoutingFieldset<M extends string>({
             {showMedia && (
               <MediaConnection media={media} disabled={disabled} />
             )}
+            {modelUpdates && <StateNotice>Есть обновления моделей.</StateNotice>}
             <ActionBar leading={actions} className={actionsClassName}>
               <Button
                 type="button"

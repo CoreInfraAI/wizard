@@ -783,6 +783,62 @@ describe("application transitions", () => {
     expect(screen.getByRole("button", { name: "Применить" })).toBeDisabled();
   });
 
+  it("announces background model updates and applies them with the current connection", async () => {
+    const user = userEvent.setup();
+    const prepare = vi.spyOn(agentCommands, "prepareAgentChange");
+    launch();
+    await screen.findByRole("radio", { name: "API-доступ" });
+    expect(screen.getByRole("button", { name: "Применить" })).toBeDisabled();
+    expect(screen.queryByText("Есть обновления моделей.")).not.toBeInTheDocument();
+    const desktop = environment.agents.value.claude_desktop;
+    if (desktop.status !== "found") throw new Error("Missing fixture desktop");
+    const token = desktop.data.token;
+    await act(async () => environment.agents.publish({
+      ...environment.agents.value,
+      claude_desktop: { ...desktop, data: { ...desktop.data, models_update_available: true } },
+    }));
+    expect(await screen.findByText("Есть обновления моделей.")).toBeVisible();
+    expect(environment.calls).not.toContain("prepare_agent_change");
+    await user.click(screen.getByRole("button", { name: "Применить" }));
+    expect(prepare).toHaveBeenCalledWith({
+      agent: "claude_desktop",
+      routing: { change: { ClaudeDesktopSetRouting: "hub" }, token: { kind: "existing", token } },
+      mediaEnabled: undefined,
+    });
+    const plan = await screen.findByRole("dialog", { name: "План изменений: Claude Desktop" });
+    await user.click(within(plan).getByRole("button", { name: "Применить" }));
+    await finishSettings(user);
+    expect(screen.queryByText("Есть обновления моделей.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Применить" })).toBeDisabled();
+    expect(environment.agents.value.claude_desktop).toMatchObject({
+      status: "found", data: { routing_mode: "hub", token, models_update_available: false },
+    });
+    expect(environment.calls).not.toContain("set_media_connection");
+  });
+
+  it("shows model updates in management and keeps the notice when catalog loading fails", async () => {
+    const user = userEvent.setup();
+    launch("all_agents", "/overview", ({ agents }) => {
+      const desktop = agents.value.claude_desktop;
+      if (desktop.status !== "found") throw new Error("Missing fixture desktop");
+      agents.publish({ ...agents.value, claude_desktop: {
+        ...desktop, data: { ...desktop.data, models_update_available: true },
+      } });
+    });
+    await user.click(await screen.findByRole("button", { name: "Панель управления" }));
+    const management = await screen.findByRole("dialog", { name: "Управление агентами" });
+    await user.click(within(management).getByRole("button", {
+      name: "Настройки подключения Claude Desktop: Есть обновления моделей",
+    }));
+    expect(within(management).getByText("Есть обновления моделей.")).toBeVisible();
+    vi.spyOn(agentCommands, "prepareAgentChange").mockRejectedValueOnce("Не удалось загрузить модели Claude Desktop.");
+    await user.click(within(management).getByRole("button", { name: "Применить" }));
+    expect(await within(management).findByText("Не удалось загрузить модели Claude Desktop.")).toBeVisible();
+    expect(within(management).getByText("Есть обновления моделей.")).toBeVisible();
+    expect(within(management).getByRole("button", { name: "Применить" })).toBeEnabled();
+    expect(environment.calls).not.toContain("apply_agent_plan");
+  });
+
   it("opens the selected hub's payment page and removes the prompt after topping up", async () => {
     const user = userEvent.setup();
     launch("balance_empty", "/overview");

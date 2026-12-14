@@ -2,17 +2,20 @@
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
+
+use super::{AgentToken, RoutingMode, applied_id, config_library, json, read_profile};
+use crate::prepared_plan::PreparedAgent;
 
 const MODELS_URL: &str = "https://hub.coreinfra.ai/claude-desktop/config";
 // Hub's stable Claude Desktop alias for DeepSeek V4.1 Flash.
 const DEEPSEEK_FLASH: &str = "claude-coreinfra-cn-1";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Models(Vec<Model>);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Model {
     name: String,
@@ -26,7 +29,7 @@ struct Model {
     supports_1m: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Effort {
     Low,
@@ -34,6 +37,52 @@ enum Effort {
     High,
     XHigh,
     Max,
+}
+
+/// In-memory catalog scoped to the active profile's key. Never serialize or log it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModelCatalog {
+    pub(super) token: AgentToken,
+    pub(super) models: Models,
+}
+
+impl ModelCatalog {
+    /// Fetch the catalog for the active Hub profile.
+    /// Failed requests leave the caller's previous catalog usable.
+    pub async fn fetch_current() -> Result<Option<Self>> {
+        let token = {
+            let _guard = PreparedAgent::ClaudeDesktop.lock()?;
+            let (mode, token, _) = read_profile(&config_library()?)?;
+            if mode != RoutingMode::Hub {
+                return Ok(None);
+            }
+            token
+        };
+        let Some(token) = token else {
+            return Ok(None);
+        };
+        let models = Models::fetch(&token.clone().into_secret()).await?;
+        Ok(Some(Self { token, models }))
+    }
+
+    pub(super) fn update_available(&self, dir: &Path, token: &AgentToken) -> Result<bool> {
+        if &self.token != token {
+            return Ok(false);
+        }
+        let _guard = PreparedAgent::ClaudeDesktop.lock()?;
+        let (mode, current_token, _) = read_profile(dir)?;
+        if mode != RoutingMode::Hub || current_token.as_ref() != Some(token) {
+            return Ok(false);
+        }
+        let meta = json::read(&dir.join("_meta.json"))?;
+        let Some(id) = applied_id(&meta)? else {
+            return Ok(false);
+        };
+        let profile = json::read(&dir.join(format!("{id}.json")))?;
+        // Compare only supported metadata, keeping Wizard's default-model ordering.
+        let current = Models::from_value(&profile["inferenceModels"]);
+        Ok(serde_json::to_value(current)? != self.models.value()?)
+    }
 }
 
 impl Models {

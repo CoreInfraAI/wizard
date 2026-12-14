@@ -119,6 +119,7 @@ export type ClaudeDesktop = {
   // CoreInfra token from the agent's configuration. Secret: never log or persist it.
   token: string | null;
   configuration_needs_apply: boolean;
+  models_update_available: boolean;
   media_needs_apply: boolean;
 };
 

@@ -10,6 +10,7 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 mod agents;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod autostart;
+mod claude_models;
 mod desktop_install;
 mod hub_auth;
 mod hub_tokens;
@@ -89,6 +90,7 @@ pub fn run_application() -> Result<()> {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(desktop_install::InstallManagers::default())
+        .manage(claude_models::CatalogState::new(None))
         .manage(proxy::ProxyState::default())
         .manage(media::State::default())
         // Proxy startup can sign out a rejected session, which clears the token list.
@@ -216,6 +218,7 @@ fn setup(app: &mut tauri::App, minimized: bool) -> Result<(), Box<dyn core::erro
     }
     updater::start(app.handle().clone(), first_run)?;
     desktop_install::start_background_checks(app.handle().clone());
+    claude_models::start_background_checks(app.handle().clone());
     Ok(())
 }
 
