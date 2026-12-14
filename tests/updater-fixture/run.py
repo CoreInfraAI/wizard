@@ -32,8 +32,10 @@ def require(condition, message):
 
 
 def run(command, *, env=None, log=None, cwd=FIXTURE):
+    # A raw Windows command line is needed for NSIS's nonstandard /D parser.
+    arguments = command if isinstance(command, str) else [str(arg) for arg in command]
     result = subprocess.run(
-        [str(arg) for arg in command], cwd=cwd, env=env,
+        arguments, cwd=cwd, env=env, shell=False,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         encoding="utf-8", errors="replace", timeout=1800,
     )
@@ -42,7 +44,8 @@ def run(command, *, env=None, log=None, cwd=FIXTURE):
     if result.returncode:
         # Signer output contains a private key; never include it in diagnostics.
         detail = "\n".join(result.stdout.splitlines()[-80:]) if log else ""
-        raise RuntimeError(f"{command[0]} failed ({result.returncode})\n{detail}")
+        program = command if isinstance(command, str) else command[0]
+        raise RuntimeError(f"{program} failed ({result.returncode})\n{detail}")
     return result.stdout.strip()
 
 
@@ -159,7 +162,13 @@ def install_old(artifact, scratch, reports):
         run(["sudo", "-n", "dpkg", "-i", artifact], log=reports / "install-old.log")
         return Path("/usr/bin") / NAME
     install = scratch / "installed fixture"
-    run([artifact, "/S", f"/D={install}"], log=reports / "install-old.log")
+    # NSIS requires /D to be last and unquoted, even when its path has spaces.
+    # Passing it as a list item lets Python quote the whole /D=... argument;
+    # NSIS then ignores it and installs into its default directory instead.
+    # Quote only the executable and ordinary arguments; no shell is involved.
+    command = subprocess.list2cmdline([str(artifact), "/S"]) + f" /D={install}"
+    print(f"Installing fixture into {install}", flush=True)
+    run(command, log=reports / "install-old.log")
     return install / f"{NAME}.exe"
 
 
