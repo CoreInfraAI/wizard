@@ -45,12 +45,6 @@ type ModeOption<M extends string> = {
   description: string;
 };
 
-export const currentModeLabels: Record<RoutingMode, string> = {
-  sub: "CoreInfra AI Hub",
-  hub: "CoreInfra AI Hub",
-  disabled: "Без CoreInfra",
-};
-
 export function routingModes(
   subscription: "Claude" | "Codex",
 ): ModeOption<RoutingMode>[] {
