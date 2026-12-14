@@ -1,0 +1,19 @@
+[package]
+name = "wizard-updater-fixture"
+version = "0.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Isolated native integration test for Wizard automatic updates"
+publish = false
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+tauri.workspace = true
+serde_json.workspace = true
+wizard-gui = { path = "../../crates/wizard-gui", features = ["updater-e2e"] }

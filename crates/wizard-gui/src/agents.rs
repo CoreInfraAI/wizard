@@ -332,6 +332,7 @@ pub(crate) async fn apply_agent_plan(
     // Only the trusted local frontend should return plans from prepare_agent_change.
     // Do not log the plan or recompute it from current settings.
     log::info!("applying agent plan");
+    let activity = crate::updater::activity(&app).await;
 
     let enables_proxy = plan.steps().iter().any(|step| {
         matches!(
@@ -349,6 +350,7 @@ pub(crate) async fn apply_agent_plan(
 
     let proxy_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
         // Keep account/Hub changes out from preflight through the last file/proxy step.
         let guard = settings::lock_state()?;
         if let Some(token) = &wizard_token {
@@ -443,17 +445,21 @@ pub(crate) async fn apply_direct_change(
             return apply_agent_plan(plan, app).await;
         }
         DirectChange::RestoreBackup { agent, id } => {
+            let activity = crate::updater::activity(&app).await;
             let restore_app = app.clone();
-            let result = tauri::async_runtime::spawn_blocking(move || match agent {
-                BackupAgent::Codex => {
-                    let _guard = settings::lock_state()?;
-                    codex::restore_backup(id, &settings::get_state(&restore_app)?)
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let _activity = activity;
+                match agent {
+                    BackupAgent::Codex => {
+                        let _guard = settings::lock_state()?;
+                        codex::restore_backup(id, &settings::get_state(&restore_app)?)
+                    }
+                    BackupAgent::Claude => {
+                        let media = settings::get_state(&restore_app)?.media.claude.is_some();
+                        claude::restore_backup(id, media)
+                    }
+                    BackupAgent::ClaudeDesktop => unreachable!(),
                 }
-                BackupAgent::Claude => {
-                    let media = settings::get_state(&restore_app)?.media.claude.is_some();
-                    claude::restore_backup(id, media)
-                }
-                BackupAgent::ClaudeDesktop => unreachable!(),
             })
             .await
             .context("backup restore task failed")

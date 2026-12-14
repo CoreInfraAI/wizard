@@ -5,11 +5,16 @@ use core::time::Duration;
 use tauri::Manager as _;
 use wizard_core::agents::claude_desktop::{self, ModelCatalog};
 
-async fn synchronize() -> anyhow::Result<bool> {
+async fn synchronize(app: &tauri::AppHandle) -> anyhow::Result<bool> {
     let Some(catalog) = ModelCatalog::fetch_current().await? else {
         return Ok(false);
     };
-    tauri::async_runtime::spawn_blocking(move || catalog.apply_current()).await?
+    let activity = crate::updater::activity(app).await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
+        catalog.apply_current()
+    })
+    .await?
 }
 
 pub(crate) fn start_background_checks(app: tauri::AppHandle) {
@@ -34,7 +39,7 @@ pub(crate) fn start_background_checks(app: tauri::AppHandle) {
             let checked_revision = agents.current().revision;
             let mut changed = false;
             if sync {
-                match synchronize().await {
+                match synchronize(&app).await {
                     Ok(applied) => changed = applied,
                     Err(error) => {
                         log::warn!("Claude Desktop automatic model update failed: {error:#}");

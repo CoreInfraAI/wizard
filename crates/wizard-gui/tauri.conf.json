@@ -92,6 +92,7 @@
   },
   "plugins": {
     "updater": {
+      "windows": { "installMode": "quiet" },
       "endpoints": [
         "https://hub.coreinfra.ai/hub/api/wizard/release?channel=stable",
         "https://github.com/CoreInfraAI/wizard/releases/latest/download/latest.json"

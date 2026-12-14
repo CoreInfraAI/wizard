@@ -9,8 +9,8 @@ pub(crate) fn run(paths: &Paths, release: bool, watch: bool) -> Result<()> {
     let config = json!({
         "plugins": {
             "updater": {
-                // "endpoints": [DEV_ENDPOINT],
-                // "pubkey": DEV_PUBLIC_KEY,
+                // A source checkout must not install a packaged release over cargo's binary.
+                "endpoints": [],
                 "dangerousInsecureTransportProtocol": false,
             },
         },

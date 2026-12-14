@@ -22,18 +22,15 @@ export function UpdateDialog({ observation, onClose }: { observation: UpdateObse
     if (document.activeElement === document.body) title.current?.querySelector<HTMLElement>("h2")?.focus();
   }, [state?.status]);
   const downloading = state?.status === "downloading";
-  const ready = state?.status === "ready_to_install";
   const installing = state?.status === "installing";
   const complete = state?.status === "up_to_date";
-  const canDownload = state?.status === "available" || (state?.status === "failed" && !!state.version);
   const progress = updateProgress(state);
-  const version = state && "version" in state ? state.version : undefined;
-  async function run(command: "request_update" | "cancel_update" | "install_update") {
+  async function retry() {
     if (inFlight.current) return;
     inFlight.current = true;
     setPending(true);
     setError(undefined);
-    try { await invoke(command); }
+    try { await invoke("retry_update_check"); }
     catch (cause) { setError(typeof cause === "string" ? cause : "Не удалось выполнить действие. Попробуйте ещё раз."); }
     finally { inFlight.current = false; setPending(false); }
   }
@@ -41,25 +38,23 @@ export function UpdateDialog({ observation, onClose }: { observation: UpdateObse
     <div ref={title}><DialogHeader title="Обновление Wizard" closeLabel="Свернуть обновление" onClose={onClose} /></div>
     <div className="onboarding-install-grid" data-focused="true">
       <TransferCard name="Wizard" brand="wizard" icon={<AppLogo markOnly />}
-        version={!downloading && !ready && !installing && currentVersion ? `Версия ${currentVersion}` : undefined}
+        version={!downloading && !installing && currentVersion ? `Версия ${currentVersion}` : undefined}
         status={downloading ? `Скачивается${progress === undefined ? "…" : ` · ${progress}%`}`
-          : ready ? `Версия ${version} — готова к установке`
           : installing ? "Устанавливается…"
           : complete ? ""
           : state?.status === "failed" ? "Не удалось обновить Wizard"
-          : version ? `Доступна версия ${version}` : "Проверяем версию…"}
+          : "Проверяем версию…"}
         detail={downloading ? `${megabytes(state.received)} / ${state.total ? megabytes(state.total) : "…"} МБ` : undefined}
-        downloading={downloading} progress={progress} filled={ready || installing || complete}
+        downloading={downloading} progress={progress} filled={installing || complete}
         tone={complete ? "success" : state?.status === "failed" ? "error" : "default"} />
     </div>
-    {(ready || installing) && <Text className="mt-4">После установки Wizard перезапустится.</Text>}
+    {(downloading || installing) && <Text className="mt-4">Wizard установит обновление и перезапустится автоматически.</Text>}
     {(error || observation.error || state?.status === "failed") && <div className="mt-4" role="alert"><ErrorText>{error ?? observation.error ?? (state?.status === "failed" ? state.message : undefined)}</ErrorText></div>}
+    {state?.status === "failed" && <Text className="mt-4">Wizard повторит попытку автоматически. Можно повторить сейчас.</Text>}
     <ActionBar className="mt-6">
-      {(downloading || ready) && <Button plain disabled={pending} onClick={() => void run("cancel_update")}>Отменить</Button>}
-      {ready ? <Button disabled={pending || !!observation.error} onClick={() => void run("install_update")}>Установить</Button>
-        : installing ? <Button outline disabled>Устанавливаем…</Button>
-        : complete ? <Button onClick={onClose}>Готово</Button>
-        : canDownload ? <Button disabled={pending || !!observation.error} onClick={() => void run("request_update")}>{state?.status === "failed" ? "Повторить" : "Скачать обновление"}</Button> : null}
+      {complete ? <Button onClick={onClose}>Готово</Button>
+        : state?.status === "failed" ? <Button disabled={pending || !!observation.error} onClick={() => void retry()}>Повторить</Button>
+        : <Button outline onClick={onClose}>Свернуть</Button>}
     </ActionBar>
   </Dialog>;
 }

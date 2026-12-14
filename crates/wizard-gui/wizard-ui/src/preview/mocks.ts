@@ -218,7 +218,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
     options.mediaSuggested ? [] : ["codex", "claude", "claude_desktop"],
   );
   const update = new Snapshots<UpdateState>(
-    scenario === "wizard_update" ? { status: "available", version: "1.0.6" }
+    scenario === "wizard_update" ? { status: "checking" }
       : scenario === "checking" || scenario === "startup"
       ? { status: "checking" }
       : scenario === "check_error"
@@ -230,19 +230,25 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
   );
   let updateGeneration = 0;
   function downloadWizardUpdate() {
-    if (update.value.status !== "available" && !(update.value.status === "failed" && update.value.version)) return;
+    if (update.value.status !== "checking" && update.value.status !== "failed") return;
     const generation = ++updateGeneration;
     const total = 84 * 1048576;
     let received = 0;
     const tick = () => {
       if (generation !== updateGeneration) return;
       received = Math.min(total, received + 4 * 1048576);
-      update.publish(received === total ? { status: "ready_to_install", version: "1.0.6" }
-        : { status: "downloading", version: "1.0.6", received, total });
-      if (received < total) later(tick, 400);
+      if (received === total) installWizardUpdate();
+      else {
+        update.publish({ status: "downloading", version: "1.0.6", received, total });
+        later(tick, 400);
+      }
     };
     update.publish({ status: "downloading", version: "1.0.6", received: 0, total });
     later(tick, 400);
+  }
+  function installWizardUpdate() {
+    update.publish({ status: "installing", version: "1.0.6" });
+    later(() => update.publish({ status: "up_to_date" }), 1000);
   }
   const tokens = new Snapshots({
     hub_id: account.value.active_hub_id,
@@ -370,7 +376,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
   function finishDownloads() {
     if (update.value.status === "downloading") {
       updateGeneration++;
-      update.publish({ status: "ready_to_install", version: "1.0.6" });
+      installWizardUpdate();
     }
     for (const desktop of ["claude", "chatgpt"] as const) {
       if (installs[desktop].value.status === "downloading") finish(desktop);
@@ -748,19 +754,8 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
             return;
           case "read_logs":
             return `[2026-11-18 20:10:00] INFO ${args.source === "proxy" ? "Proxy" : "Wizard"}: ready\n[2026-11-18 20:10:01] INFO Background release check completed\n`;
-          case "request_update":
+          case "retry_update_check":
             downloadWizardUpdate();
-            return;
-          case "cancel_update":
-            if (update.value.status === "downloading" || update.value.status === "ready_to_install") {
-              updateGeneration++;
-              update.publish({ status: "available", version: "1.0.6" });
-            }
-            return;
-          case "install_update":
-            if (update.value.status !== "ready_to_install") return;
-            update.publish({ status: "installing", version: "1.0.6" });
-            later(() => update.publish({ status: "up_to_date" }), 1000);
             return;
           case "ensure_agent_proxy":
             proxy.publish({ enabled: true });
@@ -783,6 +778,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
       { shouldMockEvents: true },
     );
     checkIdleReleases();
+    if (scenario === "wizard_update") later(downloadWizardUpdate, 250);
     if (scenario === "checking" || scenario === "startup")
       later(() => update.publish({ status: "up_to_date" }), 4000);
     if (scenario === "downloads") {

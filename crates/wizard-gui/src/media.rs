@@ -1,4 +1,5 @@
 use crate::{agents::AgentRevisionState, revision_signal::RevisionSignal, settings};
+use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
 use serde::Serialize;
 use tauri::Manager as _;
@@ -51,11 +52,14 @@ pub(crate) async fn set_media_connection(
     agent: MediaAgent,
     enabled: bool,
 ) -> Result<(), String> {
+    let activity = Arc::new(crate::updater::activity(&app).await);
     let state = app.state::<State>();
     let _guard = state.lock().await;
     let handle = app.clone();
+    let transaction = Arc::clone(&activity);
     let result: Result<()> = if enabled {
         let saved = tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+            let _activity = transaction;
             let guard = settings::lock_state()?;
             let grants = settings::get_state(&handle)?.media;
             let previous = grants.bearer(agent);
@@ -84,6 +88,7 @@ pub(crate) async fn set_media_connection(
         // Persist revocation and reload the daemon BEFORE cleaning up agent files so a
         // corrupt skill manifest or config error can never leave a revoked bearer active.
         let previous = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>> {
+            let _activity = transaction;
             let guard = settings::lock_state()?;
             let previous = settings::get_state(&handle)?
                 .media
@@ -101,6 +106,7 @@ pub(crate) async fn set_media_connection(
         };
         let daemon_sync = crate::proxy::sync(&app).await;
         let cleanup = tauri::async_runtime::spawn_blocking(move || {
+            let _activity = activity;
             media::install::sync(agent, previous.as_deref(), None)
         })
         .await
