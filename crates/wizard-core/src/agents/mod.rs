@@ -94,6 +94,17 @@ pub struct AgentStates {
 }
 
 impl AgentStates {
+    /// Compare a previously fetched Hub catalog with the current local profile.
+    pub fn check_claude_desktop_models(
+        &mut self,
+        catalog: &claude_desktop::ModelCatalog,
+    ) -> anyhow::Result<()> {
+        if let AgentDetection::Found(agent) = &mut self.claude_desktop {
+            agent.check_model_updates(catalog)?;
+        }
+        Ok(())
+    }
+
     /// Replaces token values for output outside the trusted GUI.
     pub fn redact_tokens(&mut self) {
         fn redact(token: &mut Option<AgentToken>) {

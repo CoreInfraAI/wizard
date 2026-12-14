@@ -48,12 +48,13 @@ export function OverviewAgents({ account, agents }: {
               const detection = agents.data[id];
               const found = detection.status === "found";
               const error = hasAgentDetectionError(detection);
+              const modelUpdates = found && "models_update_available" in detection.data && detection.data.models_update_available;
               const needsApply = found && (("proxy_needs_apply" in detection.data && detection.data.proxy_needs_apply) ||
                 ("configuration_needs_apply" in detection.data && detection.data.configuration_needs_apply) ||
                 ("media_needs_apply" in detection.data && detection.data.media_needs_apply));
               const name = agentPageNames[id];
               const status = error ? "Не удалось проверить" : !found ? "Не установлен"
-                : needsApply ? "Требует настройки" : currentModeLabels[detection.data.routing_mode];
+                : modelUpdates ? "Есть обновления моделей" : needsApply ? "Требует настройки" : currentModeLabels[detection.data.routing_mode];
               const desktop = id === "claude_desktop" ? "claude" : id === "codex" ? "chatgpt" : undefined;
               const versionDetection = id === "codex" && agents.data.codex.status === "found"
                 ? agents.data.codex.data.desktop : detection;
@@ -66,7 +67,7 @@ export function OverviewAgents({ account, agents }: {
                     <div className="min-w-0">
                       <a className="overview-agent-name" href={`#${agentPaths[id]}`}>{name}</a>
                       <div className="mt-1">
-                        {found ? <BadgeButton data-agent-status={id} color={error || needsApply ? "amber" : detection.data.routing_mode !== "disabled" ? "green" : "zinc"} onClick={() => openAgent(id)} aria-label={`Настройки подключения ${name}: ${status}`}>{status}</BadgeButton>
+                        {found ? <BadgeButton data-agent-status={id} color={error || needsApply || modelUpdates ? "amber" : detection.data.routing_mode !== "disabled" ? "green" : "zinc"} onClick={() => openAgent(id)} aria-label={`Настройки подключения ${name}: ${status}`}>{status}</BadgeButton>
                           : <Badge color={error ? "amber" : "zinc"}>{status}</Badge>}
                       </div>
                     </div>

@@ -40,7 +40,15 @@ pub(crate) async fn get_agent_state(app: tauri::AppHandle) -> Result<AgentStateS
         .revision;
     log::debug!("collecting agent state at revision {revision}");
     let settings = settings::get_state(&app).map_err(|error| format!("{error:#}"))?;
-    let state = collect_agent_state(&settings).await;
+    let mut state = collect_agent_state(&settings).await;
+    if let Some(catalog) = app
+        .state::<crate::claude_models::CatalogState>()
+        .current()
+        .state
+        && let Err(error) = state.check_claude_desktop_models(&catalog)
+    {
+        log::warn!("Claude Desktop model comparison failed: {error:#}");
+    }
 
     // Only a cache for the next detection: never fail the state because it was not saved.
     let detected = state.clone();

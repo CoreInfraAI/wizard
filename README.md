@@ -68,6 +68,8 @@ Wizard installs the bundled skills under `~/.claude/skills/coreinfra-video`, `~/
 
 ### Claude Desktop
 
+Wizard checks the Hub model catalog automatically on startup and every five minutes. When it differs from the active API-access profile, the agent's status and connection settings show **Есть обновления моделей**. Click **Применить** to load the latest catalog using the existing backup and desktop restart flow. Failed background checks preserve the previous catalog and retry automatically.
+
 In Hub mode, Wizard configures a gateway credential helper for Claude Desktop. The helper and the media daemon read the selected key from the same per-profile Wizard file (mode `0600` on Unix). The Claude profile holds the helper path, profile ID and key fingerprint. If an older profile has a sealed static key, select the intended Hub key on Wizard’s Claude Desktop page and click **Применить** once after updating Wizard. Subsequent daemon restarts reload that key automatically. [Claude Desktop credential helpers](https://claude.com/docs/third-party/claude-desktop/credential-helper)
 
 In Hub mode, Claude Desktop uses the `coreinfra_media` connector configured by Wizard together with the plugin `coreinfra-media` from the marketplace `coreinfra-wizard` (this repository’s `.claude-plugin/marketplace.json`). The plugin bundles the same four skills. In its other modes the media switch registers the connector with its tools only, without the plugin.

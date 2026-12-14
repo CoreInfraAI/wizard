@@ -1,7 +1,7 @@
 pub mod credential;
 mod media;
 mod models;
-pub use models::Models;
+pub use models::{ModelCatalog, Models};
 
 use super::{
     AgentDetection, AgentToken, RoutingMode,
@@ -36,7 +36,19 @@ pub(crate) struct ClaudeDesktop {
     pub routing_mode: RoutingMode,
     pub token: Option<AgentToken>,
     pub configuration_needs_apply: bool,
+    pub models_update_available: bool,
     pub media_needs_apply: bool,
+}
+
+impl ClaudeDesktop {
+    pub(super) fn check_model_updates(&mut self, catalog: &ModelCatalog) -> Result<()> {
+        if self.routing_mode == RoutingMode::Hub
+            && let Some(token) = &self.token
+        {
+            self.models_update_available = catalog.update_available(&config_library()?, token)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn detect(settings: &Settings) -> AgentDetection<ClaudeDesktop> {
@@ -68,6 +80,7 @@ pub(super) fn detect(settings: &Settings) -> AgentDetection<ClaudeDesktop> {
             routing_mode,
             token,
             configuration_needs_apply,
+            models_update_available: false,
             media_needs_apply: plan.map_or(true, |plan| !plan.info().is_empty()),
         })
     };
@@ -1386,6 +1399,96 @@ mod tests {
             assert_eq!(json::read(&fixture.files[0])?, baseline);
             assert!(!read_profile(&fixture.dir)?.2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn model_update_check_compares_metadata_without_writing_files() -> Result<()> {
+        let fixture = Fixture::new("gateway")?;
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+            true,
+        )?;
+        let token = AgentToken::new("token".into()).expect("fixture token");
+        let catalog = ModelCatalog {
+            token: token.clone(),
+            models: fixture_models(),
+        };
+        // Hub order differs from Desktop's default; this is not an update.
+        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        let before = fixture.snapshots()?;
+        for change in [
+            "added", "removed", "label", "effort", "profile", "context", "order",
+        ] {
+            let mut value = fixture_models().value()?;
+            let models = value.as_array_mut().expect("model array");
+            match change {
+                "added" => models.push(json!({
+                    "name": "claude-coreinfra-oa-4", "labelOverride": "GPT-6.3 Astra",
+                    "behavesAs": "claude-sonnet-5", "maxEffort": "max"
+                })),
+                "removed" => {
+                    models.pop();
+                }
+                "label" => models[1]["labelOverride"] = json!("Updated label"),
+                "effort" => models[2]["maxEffort"] = json!("high"),
+                "profile" => models[2]["behavesAs"] = json!("claude-sonnet-5"),
+                "context" => models[2]["supports1m"] = json!(true),
+                "order" => models.swap(1, 2),
+                _ => unreachable!(),
+            }
+            let catalog = ModelCatalog {
+                token: token.clone(),
+                models: Models::from_value(&value).expect("updated catalog"),
+            };
+            assert!(catalog.update_available(&fixture.dir, &token)?, "{change}");
+            assert!(fixture.snapshots()? == before, "{change}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn model_update_notice_clears_after_apply_and_ignores_other_credentials_or_modes() -> Result<()>
+    {
+        let fixture = Fixture::new("gateway")?;
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+            true,
+        )?;
+        let token = AgentToken::new("token".into()).expect("fixture token");
+        let catalog = ModelCatalog {
+            token: token.clone(),
+            models: Models::from_value(&json!([
+                {"name":"claude-coreinfra-oa-4", "labelOverride":"GPT-6.3 Astra"}
+            ]))
+            .expect("updated catalog"),
+        };
+        assert!(catalog.update_available(&fixture.dir, &token)?);
+        let other_token = AgentToken::new("other-token".into()).expect("other token");
+        assert!(!catalog.update_available(&fixture.dir, &other_token)?);
+        let plan = prepare_with_media(
+            &fixture.dir,
+            &fixture
+                .root
+                .path()
+                .join("Claude/claude_desktop_config.json"),
+            Some((RoutingMode::Hub, "token")),
+            false,
+            &registration(&fixture.dir)?,
+            Some(&catalog.models),
+        )?;
+        fixture.apply(plan, true)?;
+        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Hub, "other-token")?,
+            true,
+        )?;
+        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Sub, "")?,
+            true,
+        )?;
+        assert!(!catalog.update_available(&fixture.dir, &token)?);
         Ok(())
     }
 
