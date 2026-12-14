@@ -120,6 +120,9 @@ def build(version, server, scratch, reports, key):
     config = scratch / f"config-{version}.json"
     config.write_text(json.dumps({
         "version": version,
+        # Tauri also expands generate_context! in the GUI library dependency.
+        # Give both crates the fixture assets, including on a clean CI checkout.
+        "build": {"frontendDist": str(FIXTURE / "web")},
         "bundle": {"createUpdaterArtifacts": True},
         "plugins": {"updater": {
             "endpoints": [server.origin + "/latest.json"],
