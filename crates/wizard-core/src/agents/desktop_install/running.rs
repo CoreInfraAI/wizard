@@ -28,6 +28,26 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 const QUIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Stable identities of Claude processes, used only to observe a user-initiated restart.
+pub(crate) fn claude_instances() -> Result<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::app_instances(DesktopApp::Claude.spec().bundle.id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::package_instances(&DesktopApp::Claude.spec().package)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::claude_instances()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        anyhow::bail!("Claude process observation is not supported on this platform")
+    }
+}
+
 /// Configuration closes the application and writes its settings. Never force-quit an
 /// application. After success the user starts it with «Запустить агента».
 pub(crate) fn with_closed(
@@ -506,8 +526,19 @@ exit 0
 
     /// Whether the package's process runs in this user session. The installation script repeats
     /// the check with the package's exact location.
-    #[expect(unsafe_code, reason = "Win32 process enumeration")]
     pub(super) fn package_running(package: &WindowsPackage) -> bool {
+        package_processes(package, false).is_ok_and(|processes| !processes.is_empty())
+    }
+
+    pub(super) fn package_instances(package: &WindowsPackage) -> Result<Vec<String>> {
+        package_processes(package, true)?
+            .into_iter()
+            .map(process_instance)
+            .collect()
+    }
+
+    #[expect(unsafe_code, reason = "Win32 process enumeration")]
+    fn package_processes(package: &WindowsPackage, strict: bool) -> Result<Vec<u32>> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
             System::{
@@ -526,14 +557,12 @@ exit 0
         let mut session = 0;
         // SAFETY: the out pointer is valid for the call.
         if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } == 0 {
-            log::warn!("current Windows session could not be determined");
-            return false;
+            anyhow::bail!("current Windows session could not be determined");
         }
         // SAFETY: no pointers are passed; the handle is closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            log::warn!("Windows process list could not be read");
-            return false;
+            anyhow::bail!("Windows process list could not be read");
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -544,10 +573,11 @@ exit 0
             dwSize: size,
             ..Default::default()
         };
-        let mut running = false;
+        let mut processes = Vec::new();
+        let mut incomplete = false;
         // SAFETY: `entry` is a valid PROCESSENTRY32W with its size set.
         let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
-        while more && !running {
+        while more {
             let length = entry
                 .szExeFile
                 .iter()
@@ -555,19 +585,63 @@ exit 0
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
             let mut process_session = 0;
-            running = name.eq_ignore_ascii_case(&executable)
+            let candidate = name.eq_ignore_ascii_case(&executable);
+            let session_known = !candidate
                 // SAFETY: the out pointer is valid for the call.
-                && unsafe { ProcessIdToSessionId(entry.th32ProcessID, &raw mut process_session) } != 0
-                && process_session == session
-                && (!package.process_in_package
-                    || image_path(entry.th32ProcessID)
-                        .is_some_and(|path| path.to_lowercase().contains(&location)));
+                || unsafe { ProcessIdToSessionId(entry.th32ProcessID, &raw mut process_session) } != 0;
+            incomplete |= !session_known;
+            let mut running = candidate && session_known && process_session == session;
+            if running && package.process_in_package {
+                let path = image_path(entry.th32ProcessID);
+                incomplete |= path.is_none();
+                running = path.is_some_and(|path| path.to_lowercase().contains(&location));
+            }
+            if running {
+                processes.push(entry.th32ProcessID);
+            }
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
         }
         // SAFETY: the snapshot handle is valid and closed once.
         unsafe { CloseHandle(snapshot) };
-        running
+        // Do not mistake an unreadable process for a completed restart.
+        anyhow::ensure!(
+            !strict || !incomplete,
+            "Application process information unavailable"
+        );
+        Ok(processes)
+    }
+
+    #[expect(unsafe_code, reason = "Win32 process creation time query")]
+    fn process_instance(pid: u32) -> Result<String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, FILETIME},
+            System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        // SAFETY: no pointers are passed; the handle is closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        anyhow::ensure!(!process.is_null(), "Application process unavailable");
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: the handle and four out pointers are valid for the call.
+        let read = unsafe {
+            GetProcessTimes(
+                process,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        // SAFETY: the process handle is valid and closed once.
+        unsafe { CloseHandle(process) };
+        anyhow::ensure!(read != 0, "Application launch time unavailable");
+        Ok(format!(
+            "{pid}:{}:{}",
+            created.dwHighDateTime, created.dwLowDateTime
+        ))
     }
 
     #[expect(unsafe_code, reason = "Win32 process queries")]
@@ -682,6 +756,35 @@ mod linux {
             log::warn!("process list could not be read");
             Vec::new()
         })
+    }
+
+    pub(super) fn claude_instances() -> Result<Vec<String>> {
+        use std::os::fd::AsRawFd as _;
+
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        find_current_user_app_processes(&claude_executable)?
+            .iter()
+            .filter(|process| command(process).is_some())
+            .map(|process| {
+                let handle = process
+                    .handle
+                    .as_ref()
+                    .context("Application process unavailable")?;
+                let stat =
+                    fs::read_to_string(format!("/proc/self/fd/{}/stat", handle.as_raw_fd()))?;
+                let pid = stat
+                    .split_ascii_whitespace()
+                    .next()
+                    .context("Missing process ID")?;
+                // comm may contain spaces and parentheses; field 22 is the start time.
+                let (_, fields) = stat.rsplit_once(')').context("Invalid process stat")?;
+                let started = fields
+                    .split_ascii_whitespace()
+                    .nth(19)
+                    .context("Missing process start time")?;
+                Ok(format!("{}:{pid}:{started}", boot.trim()))
+            })
+            .collect()
     }
 
     pub(super) fn claude_executable(path: &Path) -> bool {

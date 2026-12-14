@@ -114,7 +114,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
           data: {
             ...routing,
             configuration_needs_apply: false,
-            models_update_available: false,
+            restart_required: false,
             media_needs_apply: false,
             path: "/Applications/Claude.app",
             version: detectedVersion.claude,
@@ -565,7 +565,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
                 next.claude_desktop = {
                   status: "found",
                   data: {
-                    ...(next.claude_desktop.status === "found" ? next.claude_desktop.data : { ...unconfigured, configuration_needs_apply: false, models_update_available: false }),
+                    ...(next.claude_desktop.status === "found" ? next.claude_desktop.data : { ...unconfigured, configuration_needs_apply: false, restart_required: false }),
                     media_needs_apply: false,
                     path: release(desktop).path,
                     version: versions[desktop],
@@ -699,7 +699,7 @@ export function createMockEnvironment(scenario: Scenario = "update", options: Mo
                 ...agents.value,
                 [plan.agent]: {
                   ...detection,
-                  data: { ...detection.data, routing_mode: plan.mode, token: plan.token, proxy_needs_apply: false, ...(plan.agent === "claude_desktop" && { configuration_needs_apply: false, models_update_available: false }), ...(plan.agent === "claude" && { media_needs_apply: false }) },
+                  data: { ...detection.data, routing_mode: plan.mode, token: plan.token, proxy_needs_apply: false, ...(plan.agent === "claude_desktop" && { configuration_needs_apply: false, restart_required: false }), ...(plan.agent === "claude" && { media_needs_apply: false }) },
                 },
               });
             return;

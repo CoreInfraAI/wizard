@@ -345,7 +345,7 @@ export function AgentPage({
                   (!proxyStartup.starting && proxy.proxy?.enabled === false))
               }
               agent="claude_desktop"
-              modelsUpdateAvailable={desktop.data.models_update_available}
+              restartRequired={desktop.data.restart_required}
               mediaNeedsApply={desktop.data.media_needs_apply}
               modes={routingModes("Claude")}
               mode={desktop.data.routing_mode}

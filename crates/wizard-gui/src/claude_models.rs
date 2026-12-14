@@ -1,41 +1,59 @@
-//! Background model checks do not delay local agent discovery or change profiles.
+//! Apply Hub model metadata in the background without closing the agent.
 
 use crate::{agents::AgentRevisionState, revision_signal::RevisionSignal};
 use core::time::Duration;
 use tauri::Manager as _;
-use wizard_core::agents::claude_desktop::ModelCatalog;
+use wizard_core::agents::claude_desktop::{self, ModelCatalog};
 
-pub(crate) type CatalogState = RevisionSignal<Option<ModelCatalog>>;
+async fn synchronize() -> anyhow::Result<bool> {
+    let Some(catalog) = ModelCatalog::fetch_current().await? else {
+        return Ok(false);
+    };
+    tauri::async_runtime::spawn_blocking(move || catalog.apply_current()).await?
+}
 
 pub(crate) fn start_background_checks(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let catalog = app.state::<CatalogState>();
         let agents = app.state::<RevisionSignal<AgentRevisionState>>();
         let mut revision = Some(agents.current().revision);
-        let mut timer = tokio::time::interval(Duration::from_mins(5));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut restart_required = None;
+        let mut catalog_timer = tokio::time::interval(Duration::from_mins(5));
+        let mut status_timer = tokio::time::interval(Duration::from_secs(2));
+        catalog_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        status_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = timer.tick() => {},
+            let sync = tokio::select! {
+                _ = catalog_timer.tick() => true,
+                _ = status_timer.tick() => false,
                 snapshot = agents.wait(revision) => {
                     let Ok(snapshot) = snapshot else { break };
                     revision = Some(snapshot.revision);
+                    true
                 }
-            }
+            };
             let checked_revision = agents.current().revision;
-            match ModelCatalog::fetch_current().await {
-                Ok(next) => {
-                    if catalog
-                        .update(|current| (current != &next).then_some(next))
-                        .is_some()
-                        && let Some(published) = agents.update(|_| Some(AgentRevisionState))
-                        && published.revision == checked_revision.wrapping_add(1)
-                    {
-                        // Consume our own notification, but retain concurrent profile changes.
-                        revision = Some(published.revision);
+            let mut changed = false;
+            if sync {
+                match synchronize().await {
+                    Ok(applied) => changed = applied,
+                    Err(error) => {
+                        log::warn!("Claude Desktop automatic model update failed: {error:#}");
                     }
                 }
-                Err(error) => log::warn!("Claude Desktop model check failed: {error:#}"),
+            }
+            match tauri::async_runtime::spawn_blocking(claude_desktop::restart_required).await {
+                Ok(Ok(next)) => {
+                    changed |= restart_required != Some(next);
+                    restart_required = Some(next);
+                }
+                result => log::warn!("Claude Desktop restart status unavailable: {result:?}"),
+            }
+            if changed
+                && let Some(published) = agents.update(|_| Some(AgentRevisionState))
+                && published.revision == checked_revision.wrapping_add(1)
+            {
+                // Consume our own notification, but retain concurrent profile changes.
+                revision = Some(published.revision);
             }
         }
     });

@@ -1,7 +1,9 @@
 pub mod credential;
 mod media;
 mod models;
+mod restart;
 pub use models::{ModelCatalog, Models};
+pub use restart::required as restart_required;
 
 use super::{
     AgentDetection, AgentToken, RoutingMode,
@@ -36,19 +38,8 @@ pub(crate) struct ClaudeDesktop {
     pub routing_mode: RoutingMode,
     pub token: Option<AgentToken>,
     pub configuration_needs_apply: bool,
-    pub models_update_available: bool,
+    pub restart_required: bool,
     pub media_needs_apply: bool,
-}
-
-impl ClaudeDesktop {
-    pub(super) fn check_model_updates(&mut self, catalog: &ModelCatalog) -> Result<()> {
-        if self.routing_mode == RoutingMode::Hub
-            && let Some(token) = &self.token
-        {
-            self.models_update_available = catalog.update_available(&config_library()?, token)?;
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn detect(settings: &Settings) -> AgentDetection<ClaudeDesktop> {
@@ -80,7 +71,11 @@ pub(super) fn detect(settings: &Settings) -> AgentDetection<ClaudeDesktop> {
             routing_mode,
             token,
             configuration_needs_apply,
-            models_update_available: false,
+            restart_required: restart::required_at(&dir, super::desktop_install::claude_instances)
+                .unwrap_or_else(|error| {
+                    log::warn!("Claude Desktop update receipt could not be read: {error:#}");
+                    false
+                }),
             media_needs_apply: plan.map_or(true, |plan| !plan.info().is_empty()),
         })
     };
@@ -1402,20 +1397,40 @@ mod tests {
         Ok(())
     }
 
+    fn update_catalog(fixture: &Fixture, models: Models) -> Result<ModelCatalog> {
+        let meta = json::read(&fixture.files[1])?;
+        Ok(ModelCatalog {
+            profile_id: applied_id(&meta)?.expect("fixture profile").to_owned(),
+            token: AgentToken::new("token".into()).expect("fixture token"),
+            models,
+        })
+    }
+
+    fn updated_models() -> Models {
+        Models::from_value(&json!([
+            {"name":"claude-coreinfra-oa-4", "labelOverride":"GPT-6.3 Astra"}
+        ]))
+        .expect("updated catalog")
+    }
+
+    fn old_instances() -> Vec<String> {
+        vec!["100:original-launch".into()]
+    }
+
     #[test]
-    fn model_update_check_compares_metadata_without_writing_files() -> Result<()> {
+    fn automatic_model_update_compares_metadata_without_rewriting_unchanged_files() -> Result<()> {
         let fixture = Fixture::new("gateway")?;
         fixture.apply(
             prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
             true,
         )?;
-        let token = AgentToken::new("token".into()).expect("fixture token");
-        let catalog = ModelCatalog {
-            token: token.clone(),
-            models: fixture_models(),
-        };
+        let catalog = update_catalog(&fixture, fixture_models())?;
         // Hub order differs from Desktop's default; this is not an update.
-        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        assert!(
+            catalog
+                .prepare_at(&fixture.dir, || panic!("no need to inspect processes"))?
+                .is_none()
+        );
         let before = fixture.snapshots()?;
         for change in [
             "added", "removed", "label", "effort", "profile", "context", "order",
@@ -1423,10 +1438,8 @@ mod tests {
             let mut value = fixture_models().value()?;
             let models = value.as_array_mut().expect("model array");
             match change {
-                "added" => models.push(json!({
-                    "name": "claude-coreinfra-oa-4", "labelOverride": "GPT-6.3 Astra",
-                    "behavesAs": "claude-sonnet-5", "maxEffort": "max"
-                })),
+                "added" => models
+                    .push(json!({"name":"claude-coreinfra-oa-4", "labelOverride":"GPT-6.3 Astra"})),
                 "removed" => {
                     models.pop();
                 }
@@ -1437,58 +1450,244 @@ mod tests {
                 "order" => models.swap(1, 2),
                 _ => unreachable!(),
             }
-            let catalog = ModelCatalog {
-                token: token.clone(),
-                models: Models::from_value(&value).expect("updated catalog"),
-            };
-            assert!(catalog.update_available(&fixture.dir, &token)?, "{change}");
+            let catalog = update_catalog(
+                &fixture,
+                Models::from_value(&value).expect("updated catalog"),
+            )?;
+            assert!(
+                catalog
+                    .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                    .is_some(),
+                "{change}"
+            );
             assert!(fixture.snapshots()? == before, "{change}");
         }
         Ok(())
     }
 
     #[test]
-    fn model_update_notice_clears_after_apply_and_ignores_other_credentials_or_modes() -> Result<()>
-    {
+    fn automatic_model_update_preserves_configuration_and_persists_restart_receipt() -> Result<()> {
         let fixture = Fixture::new("gateway")?;
         fixture.apply(
             prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
             true,
         )?;
-        let token = AgentToken::new("token".into()).expect("fixture token");
-        let catalog = ModelCatalog {
-            token: token.clone(),
-            models: Models::from_value(&json!([
-                {"name":"claude-coreinfra-oa-4", "labelOverride":"GPT-6.3 Astra"}
-            ]))
-            .expect("updated catalog"),
-        };
-        assert!(catalog.update_available(&fixture.dir, &token)?);
-        let other_token = AgentToken::new("other-token".into()).expect("other token");
-        assert!(!catalog.update_available(&fixture.dir, &other_token)?);
-        let plan = prepare_with_media(
-            &fixture.dir,
-            &fixture
-                .root
-                .path()
-                .join("Claude/claude_desktop_config.json"),
-            Some((RoutingMode::Hub, "token")),
-            false,
-            &registration(&fixture.dir)?,
-            Some(&catalog.models),
+        let mut original = json::read(&fixture.files[0])?;
+        original["inferenceCustomSetting"] = json!("keep");
+        original["egressProxyAuth"] = json!("keep-proxy-credential");
+        std::fs::write(&fixture.files[0], original.to_string())?;
+        let before = fixture.snapshots()?;
+        let catalog = update_catalog(&fixture, updated_models())?;
+        let credential_path = credential::path(&fixture.dir, &catalog.profile_id)?;
+        let credential = FileSnapshot::read(&credential_path)?;
+        let plan = catalog
+            .prepare_at(&fixture.dir, || Ok(old_instances()))?
+            .expect("update plan");
+        assert!(!plan.restarts_desktop());
+        assert!(!restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+        plan.apply_with_backup(
+            Some(fixture.manager()),
+            |_| panic!("proxy must not change"),
+            |_| panic!("proxy must not change"),
         )?;
-        fixture.apply(plan, true)?;
-        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        original["inferenceModels"] = catalog.models.value()?;
+        assert_eq!(json::read(&fixture.files[0])?, original);
+        assert!(fixture.snapshots()?[1..] == before[1..]);
+        assert!(FileSnapshot::read(&credential_path)? == credential);
+        let backup = fixture.manager().restore_changes(2)?;
+        assert_eq!(backup.len(), 4);
+        for (path, snapshot) in fixture.files.iter().zip(&before) {
+            assert!(
+                backup
+                    .iter()
+                    .any(|change| change.path() == path && change.after == *snapshot)
+            );
+        }
+        assert!(
+            backup
+                .iter()
+                .any(|change| change.path() == &credential_path && change.after == credential)
+        );
+        // Each read reconstructs the status from disk, including after a Wizard restart.
+        assert!(restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+        assert!(
+            catalog
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .is_none()
+        );
+        assert!(restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+        assert!(restart::required_at(&fixture.dir, || anyhow::bail!(
+            "process query unavailable"
+        ))?);
+        assert!(!restart::required_at(&fixture.dir, || Ok(Vec::new()))?);
+        // PID reuse (or a quick restart between checks) does not keep the notice alive.
+        assert!(!restart::required_at(&fixture.dir, || Ok(vec![
+            "100:new-launch".into()
+        ]))?);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_model_update_rejects_stale_profiles_keys_modes_and_context_conflicts() -> Result<()>
+    {
+        for changed in ["profile", "selection", "preferences", "credential"] {
+            let fixture = Fixture::new("gateway")?;
+            fixture.apply(
+                prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+                true,
+            )?;
+            let catalog = update_catalog(&fixture, updated_models())?;
+            let plan = catalog
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .expect("update plan");
+            let path = match changed {
+                "profile" => fixture.files[0].clone(),
+                "selection" => fixture.files[1].clone(),
+                "preferences" => fixture.files[2].clone(),
+                "credential" => credential::path(&fixture.dir, &catalog.profile_id)?,
+                _ => unreachable!(),
+            };
+            let mut value = json::read(&path)?;
+            value["externalEdit"] = json!(true);
+            std::fs::write(&path, value.to_string())?;
+            let before = fixture.snapshots()?;
+            assert!(
+                plan.apply_with_backup(Some(fixture.manager()), |_| panic!(), |_| panic!())
+                    .is_err()
+            );
+            assert!(fixture.snapshots()? == before);
+            assert!(!restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+        }
+        let fixture = Fixture::new("gateway")?;
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+            true,
+        )?;
+        let catalog = update_catalog(&fixture, updated_models())?;
+        assert!(
+            catalog
+                .prepare_at(&fixture.dir, || anyhow::bail!("process query failed"))
+                .is_err()
+        );
+        let mut other_profile = catalog.clone();
+        other_profile.profile_id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            other_profile
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .is_none()
+        );
         fixture.apply(
             prepare_routing_at(&fixture.dir, RoutingMode::Hub, "other-token")?,
             true,
         )?;
-        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        assert!(
+            catalog
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .is_none()
+        );
         fixture.apply(
             prepare_routing_at(&fixture.dir, RoutingMode::Sub, "")?,
             true,
         )?;
-        assert!(!catalog.update_available(&fixture.dir, &token)?);
+        assert!(
+            catalog
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_notice_requires_a_successful_update_and_matches_the_current_profile() -> Result<()> {
+        for running in [true, false] {
+            let fixture = Fixture::new("gateway")?;
+            fixture.apply(
+                prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+                true,
+            )?;
+            let catalog = update_catalog(&fixture, updated_models())?;
+            let instances = || {
+                if running {
+                    Ok(old_instances())
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            // A receipt saved just before a failed profile write must not claim success.
+            let plan = catalog
+                .prepare_at(&fixture.dir, instances)?
+                .expect("update plan");
+            let receipt = plan
+                .steps()
+                .iter()
+                .find_map(|step| match step {
+                    PreparedStep::ChangeFile { change }
+                        if change.path().ends_with("claude-desktop-model-update.json") =>
+                    {
+                        Some(change.clone())
+                    }
+                    _ => None,
+                })
+                .expect("update receipt");
+            FileChange::apply_all(&[receipt])?;
+            assert!(!restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+            catalog
+                .prepare_at(&fixture.dir, instances)?
+                .expect("update plan")
+                .apply_with_backup(Some(fixture.manager()), |_| panic!(), |_| panic!())?;
+            assert_eq!(
+                restart::required_at(&fixture.dir, || Ok(old_instances()))?,
+                running
+            );
+            let original_meta = std::fs::read(&fixture.files[1])?;
+            std::fs::write(&fixture.files[1], "{}")?;
+            assert!(!restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+            std::fs::write(&fixture.files[1], original_meta)?;
+            let key_path = credential::path(&fixture.dir, &catalog.profile_id)?;
+            let mut key = json::read(&key_path)?;
+            key["token"] = json!("rotated-token");
+            std::fs::write(key_path, key.to_string())?;
+            assert!(!restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_followup_update_preserves_the_previous_restart_notice() -> Result<()> {
+        let fixture = Fixture::new("gateway")?;
+        fixture.apply(
+            prepare_routing_at(&fixture.dir, RoutingMode::Hub, "token")?,
+            true,
+        )?;
+        update_catalog(&fixture, updated_models())?
+            .prepare_at(&fixture.dir, || Ok(old_instances()))?
+            .expect("update plan")
+            .apply_with_backup(Some(fixture.manager()), |_| panic!(), |_| panic!())?;
+        let before = fixture.snapshots()?;
+        for _ in 0..3 {
+            let plan = update_catalog(&fixture, fixture_models())?
+                .prepare_at(&fixture.dir, || Ok(old_instances()))?
+                .expect("next update plan");
+            let receipt = plan
+                .steps()
+                .iter()
+                .find_map(|step| match step {
+                    PreparedStep::ChangeFile { change }
+                        if change.path().ends_with("claude-desktop-model-update.json") =>
+                    {
+                        Some(change.clone())
+                    }
+                    _ => None,
+                })
+                .expect("update receipt");
+            // Simulate interruption between the receipt and profile replacements.
+            FileChange::apply_all(core::slice::from_ref(&receipt))?;
+            assert!(fixture.snapshots()? == before);
+            assert!(restart::required_at(&fixture.dir, || Ok(old_instances()))?);
+            let saved = std::fs::read_to_string(receipt.path())?;
+            assert_eq!(serde_json::from_str::<Vec<Value>>(&saved)?.len(), 2);
+            assert!(!saved.contains("token"));
+        }
         Ok(())
     }
 
