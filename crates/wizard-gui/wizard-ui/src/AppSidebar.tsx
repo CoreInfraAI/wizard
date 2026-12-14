@@ -69,8 +69,7 @@ export function AppSidebar({
         <SidebarLabel className="min-w-0">
           <span className="block truncate">{label}</span>
           {restartRequired && (
-            <span className="mt-0.5 flex items-center gap-1.5 text-xs/4 font-normal text-amber-700 dark:text-amber-400">
-              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+            <span className="mt-0.5 block text-xs/4 font-normal text-amber-700 dark:text-amber-400">
               {restartRequiredLabel}
             </span>
           )}
