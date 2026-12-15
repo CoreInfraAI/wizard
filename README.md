@@ -129,7 +129,7 @@ CI also runs a catalog E2E on Linux, macOS and Windows. Wizard installs the bund
 
    - **macOS:** `app` (application), `dmg` (disk image).
    - **Windows:** `nsis` (EXE installer), `msi` (MSI installer).
-   - **Linux:** `appimage` (AppImage), `deb` (Debian / Ubuntu), `rpm` (Fedora / RPM).
+   - **Linux:** `appimage` (AppImage), `deb` (DEB), `rpm` (RPM).
 
    Build from the repository root, replacing `BUNDLE` with your chosen format (for example, `app` on macOS):
 
