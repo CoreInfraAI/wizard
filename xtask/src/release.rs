@@ -69,7 +69,8 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
             ("macOS", "Intel", "DMG", "darwin-x64.dmg"),
             ("Windows", "x64", "EXE", "windows-x64.exe"),
             ("Windows", "ARM64", "EXE", "windows-arm64.exe"),
-            ("Ubuntu / Debian", "x64", "DEB", "linux-amd64.deb"),
+            ("Linux", "x64", "DEB", "linux-amd64.deb"),
+            ("Linux", "x64", "RPM", "linux-amd64.rpm"),
         ] {
             let url = release_asset_url(&repository, &tag, &format!("{release_name}-{suffix}"));
             writeln!(body, "| {platform} | {architecture} | [{label}]({url}) |")?;
@@ -187,6 +188,32 @@ fn target_names(target: &str) -> Result<(&'static str, &'static str)> {
         "aarch64-pc-windows-msvc" => ("windows", "arm64"),
         _ => bail!("unsupported release target: {target}"),
     })
+}
+
+fn rpm_package_version(version: &semver::Version, stable_release: &str) -> (String, String) {
+    if version.pre.is_empty() {
+        (version.to_string(), stable_release.to_owned())
+    } else {
+        (
+            format!("{}.{}.{}", version.major, version.minor, version.patch),
+            format!("0.{}", version.pre),
+        )
+    }
+}
+
+fn rpm_package_name(
+    product_name: &str,
+    version: &semver::Version,
+    release: &str,
+    arch: &str,
+) -> Result<String> {
+    let arch = match arch {
+        "amd64" => "x86_64",
+        "arm64" | "aarch64" => "aarch64",
+        _ => bail!("unsupported RPM architecture: {arch}"),
+    };
+    let (version, release) = rpm_package_version(version, release);
+    Ok(format!("{product_name}-{version}-{release}.{arch}.rpm"))
 }
 
 /// File in the notarization directory that holds the submission ID.
@@ -325,10 +352,10 @@ pub(crate) fn build(
     }
 
     // RELEASE_TARGETS: update when adding a release platform.
-    let bundles: &[&str] = match platform {
-        "darwin" => &["app", "dmg"],
-        "linux" => &["deb"],
-        "windows" => &["nsis"],
+    let bundle_groups: &[&[&str]] = match platform {
+        "darwin" => &[&["app", "dmg"]],
+        "linux" => &[&["deb"], &["rpm"]],
+        "windows" => &[&["nsis"]],
         _ => bail!("unsupported release target: {target}"),
     };
     let build_config = build_config(dev.then_some(&version));
@@ -336,42 +363,76 @@ pub(crate) fn build(
         compile_app(paths, target, &build_config)?;
     }
 
-    let mut bundle_command = clean_build_command("node");
-    bundle_command
-        .arg(TAURI_CLI)
-        .args(["bundle", "--target", target, "--bundles"])
-        .args(bundles)
-        .args(["--config", &build_config])
-        .current_dir(&paths.wizard);
-    // Without --notarize-dir, the bundle keeps the ad-hoc signature from tauri.conf.json.
-    apple::remove_env(&mut bundle_command);
-    if let Some((signing, ..)) = &apple_credentials {
-        signing.apply(&mut bundle_command);
+    // RPM orders 0.dev.N before stable release 1; updater versions remain semver.
+    let rpm_config = dev.then(|| {
+        let (version, release) = rpm_package_version(&version, "1");
+        json!({
+            "version": version,
+            "bundle": { "linux": { "rpm": { "release": release } } },
+        })
+        .to_string()
+    });
+    for bundles in bundle_groups {
+        let mut bundle_command = clean_build_command("node");
+        bundle_command
+            .arg(TAURI_CLI)
+            .args(["bundle", "--target", target, "--bundles"])
+            .args(*bundles)
+            .args(["--config", &build_config])
+            .current_dir(&paths.wizard);
+        if bundles.contains(&"rpm")
+            && let Some(rpm_config) = &rpm_config
+        {
+            bundle_command.args(["--config", rpm_config]);
+        }
+        // Without --notarize-dir, the bundle keeps the ad-hoc signature from tauri.conf.json.
+        apple::remove_env(&mut bundle_command);
+        if let Some((signing, ..)) = &apple_credentials {
+            signing.apply(&mut bundle_command);
+        }
+        if platform == "darwin" {
+            // better looking .dmg
+            bundle_command.env("TAURI_BUNDLER_DMG_IGNORE_CI", "true");
+        }
+        require_success(bundle_command.status()?, "tauri bundle")?;
     }
-    if platform == "darwin" {
-        // better looking .dmg
-        bundle_command.env("TAURI_BUNDLER_DMG_IGNORE_CI", "true");
-    }
-    require_success(bundle_command.status()?, "tauri bundle")?;
 
     if platform == "darwin" {
         verify_macos_app_signature(&bundle_dir.join("macos").join(format!("{product_name}.app")))?;
     }
 
+    let rpm_release = config["bundle"]["linux"]["rpm"]["release"]
+        .as_str()
+        .filter(|release| !release.is_empty())
+        .unwrap_or("1");
     // RELEASE_TARGETS: update when adding a release platform.
-    let updater_artifact = match platform {
-        "darwin" => bundle_dir
-            .join("macos")
-            .join(format!("{product_name}.app.tar.gz")),
-        "linux" => bundle_dir
-            .join("deb")
-            .join(format!("{product_name}_{version}_{arch}.deb")),
-        "windows" => bundle_dir
-            .join("nsis")
-            .join(format!("{product_name}_{version}_{arch}-setup.exe")),
+    let updater_artifacts = match platform {
+        "darwin" => vec![
+            bundle_dir
+                .join("macos")
+                .join(format!("{product_name}.app.tar.gz")),
+        ],
+        "linux" => vec![
+            bundle_dir
+                .join("deb")
+                .join(format!("{product_name}_{version}_{arch}.deb")),
+            bundle_dir.join("rpm").join(rpm_package_name(
+                product_name,
+                &version,
+                rpm_release,
+                arch,
+            )?),
+        ],
+        "windows" => vec![
+            bundle_dir
+                .join("nsis")
+                .join(format!("{product_name}_{version}_{arch}-setup.exe")),
+        ],
         _ => bail!("unsupported release target: {target}"),
     };
-    verify_updater_signature(&updater_artifact, updater_public_key)?;
+    for artifact in &updater_artifacts {
+        verify_updater_signature(artifact, updater_public_key)?;
+    }
 
     fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
     let release_name = product_name.replace(' ', "-");
@@ -407,15 +468,24 @@ pub(crate) fn build(
             )
         }
         "linux" => {
-            let installer = format!("{product_name}_{version}_{arch}.deb");
-            copy(
-                format!("deb/{installer}"),
-                format!("{release_name}-linux-{arch}.deb"),
-            )?;
-            copy(
-                format!("deb/{installer}.sig"),
-                format!("{release_name}-linux-{arch}.deb.sig"),
-            )
+            let packages = [
+                ("deb", format!("{product_name}_{version}_{arch}.deb")),
+                (
+                    "rpm",
+                    rpm_package_name(product_name, &version, rpm_release, arch)?,
+                ),
+            ];
+            for (format, installer) in packages {
+                copy(
+                    format!("{format}/{installer}"),
+                    format!("{release_name}-linux-{arch}.{format}"),
+                )?;
+                copy(
+                    format!("{format}/{installer}.sig"),
+                    format!("{release_name}-linux-{arch}.{format}.sig"),
+                )?;
+            }
+            Ok(())
         }
         "windows" => {
             let installer = format!("{product_name}_{version}_{arch}-setup.exe");
@@ -658,6 +728,12 @@ pub(crate) fn generate_latest_json(
             tag,
             &format!("{release_name}-linux-amd64.deb.sig"),
         )?,
+        "linux-x86_64-rpm": updater_entry(
+            assets,
+            repository,
+            tag,
+            &format!("{release_name}-linux-amd64.rpm.sig"),
+        )?,
         "windows-x86_64": updater_entry(
             assets,
             repository,
@@ -720,4 +796,30 @@ fn updater_entry(
 
 fn release_asset_url(repository: &str, tag: &str, asset_name: &str) -> String {
     format!("https://github.com/{repository}/releases/download/{tag}/{asset_name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpm_versions_keep_dev_releases_below_stable() {
+        let dev = semver::Version::parse("1.1.1-dev.12").expect("valid dev version");
+        assert_eq!(
+            rpm_package_version(&dev, "1"),
+            ("1.1.1".to_owned(), "0.dev.12".to_owned())
+        );
+        assert_eq!(
+            rpm_package_name("CoreInfra Wizard", &dev, "1", "amd64")
+                .expect("valid RPM package name"),
+            "CoreInfra Wizard-1.1.1-0.dev.12.x86_64.rpm"
+        );
+
+        let stable = semver::Version::parse("1.1.1").expect("valid stable version");
+        assert_eq!(
+            rpm_package_name("CoreInfra Wizard", &stable, "3", "arm64")
+                .expect("valid RPM package name"),
+            "CoreInfra Wizard-1.1.1-3.aarch64.rpm"
+        );
+    }
 }

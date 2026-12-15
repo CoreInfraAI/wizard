@@ -26,7 +26,7 @@ fn check(status: std::process::ExitStatus, operation: &str) -> io::Result<()> {
     }
 }
 
-// dpkg owns the unit file. Stop the process, but never delete the unit here.
+// The system package owns the unit file. Stop the process, but never delete the unit here.
 pub(super) async fn uninstall() -> io::Result<bool> {
     let status = systemctl(&["stop", UNIT]).await?;
     if status.code() == Some(5) {

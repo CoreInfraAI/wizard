@@ -61,6 +61,14 @@
     "linux": {
       "deb": {
         "files": {
+          "/usr/lib/systemd/user/default.target.d/wizard-proxy.conf": "linux/wizard-proxy.conf",
+          "/usr/lib/systemd/user/wizard-proxy.service": "linux/wizard-proxy.service"
+        },
+        "preRemoveScript": "linux/prerm"
+      },
+      "rpm": {
+        "files": {
+          "/usr/lib/systemd/user/default.target.d/wizard-proxy.conf": "linux/wizard-proxy.conf",
           "/usr/lib/systemd/user/wizard-proxy.service": "linux/wizard-proxy.service"
         },
         "preRemoveScript": "linux/prerm"

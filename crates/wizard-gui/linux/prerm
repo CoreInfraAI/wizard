@@ -1,20 +1,43 @@
 #!/bin/sh
 set -eu
 
+# dpkg passes "remove" and rpm passes 0 only for the final removal.
 # Upgrades replace the package in place; Wizard handles version changes.
-[ "$1" = remove ] || exit 0
+[ "${1-}" = remove ] || [ "${1-}" = 0 ] || exit 0
 [ -d /run/systemd/system ] || exit 0
 
 for runtime in /run/user/[0-9]*; do
     [ -S "$runtime/systemd/private" ] || continue
     uid=${runtime##*/}
     case "$uid" in *[!0-9]*) continue ;; esac
-    # Speak to the manager as its owner, never as root on a user's socket.
+    # Access both the session bus and the manager as their owner.
     user=$(id -nu "$uid")
     status=0
     runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-        systemctl --user --no-ask-password stop wizard-proxy.service || status=$?
-    # A missing unit or a session that ended during removal needs no cleanup.
-    [ "$status" = 0 ] || [ "$status" = 5 ] || [ ! -S "$runtime/systemd/private" ] || exit "$status"
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'SESSION' || status=$?
+# Match wizard-system-proxy's disable operation. Leave the shared mode and
+# unrelated protocols alone, including when a user has replaced just one host.
+if [ -S "$XDG_RUNTIME_DIR/bus" ] && command -v gsettings >/dev/null &&
+    [ "$(gsettings get org.gnome.system.proxy mode 2>/dev/null)" = "'manual'" ]; then
+    for protocol in http https; do
+        schema=org.gnome.system.proxy.$protocol
+        host=$(gsettings get "$schema" host)
+        [ "$host" = "'127.0.0.1'" ] || continue
+        port=$(gsettings get "$schema" port)
+        [ "$port" = 33787 ] || continue
+        gsettings set "$schema" host "''"
+        # A failed dconf commit can leave gsettings with a successful exit status.
+        if [ "$(gsettings get "$schema" host)" != "''" ]; then
+            echo "Could not clear Wizard's GNOME $protocol proxy" >&2
+            exit 1
+        fi
+    done
+fi
+systemctl --user --no-ask-password stop wizard-proxy.service || {
+    status=$?
+    [ "$status" = 5 ] || exit "$status"  # No such unit.
+}
+SESSION
+    # A session that ended during removal needs no further cleanup.
+    [ "$status" = 0 ] || [ ! -S "$runtime/systemd/private" ] || exit "$status"
 done

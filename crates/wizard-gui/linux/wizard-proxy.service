@@ -1,5 +1,7 @@
 [Unit]
 Description=CoreInfra Wizard local proxy
+# Skip users who have never run Wizard. The daemon checks saved demand before binding.
+ConditionPathExists=%E/ai.coreinfra.wizard/config.toml
 
 [Service]
 ExecStart=/usr/bin/wizard --proxy
