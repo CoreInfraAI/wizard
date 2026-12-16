@@ -16,11 +16,16 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 const OR_MODEL: &str = "example/cinema";
 const FAL_MODEL: &str = "example/flux/image-to-video";
+/// A fal-backed model as Hub lists it: the `OpenRouter` route first, then its fal endpoints.
+const ROUTED_MODEL: &str = "example/flux-max";
 const KEY: &str = "fixture-upstream-secret";
 const LOCAL: &str = "fixture-local-grant";
 const MP4: &[u8] = include_bytes!("../../tests/fixtures/blue.mp4");
 const TTS_MODEL: &str = "example/voice";
+/// Takes one reference audio clip, which excludes `voice`.
+const CLONE_MODEL: &str = "example/clone";
 const STT_MODEL: &str = "example/scribe";
+const SIGNED_URL: &str = "https://CDN.example:443/media/a%2Fb?sig=ab%2Bc+d&id=1&id=2";
 const MP3: &[u8] = b"ID3\x04fixture-mp3";
 const IMAGE_MODEL: &str = "example/paint";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture-png";
@@ -63,6 +68,7 @@ fn catalog() -> Value {
     json!({"providers":{"test":{"models":{
         OR_MODEL:{"category":"videos","display_name":"Cinema","endpoints":[OPENROUTER],"prices":{"video_seconds":2_500_000},"lowest_prices":{"video_seconds":1_000_000}},
         FAL_MODEL:{"category":"videos","endpoints":[FAL],"prices":{"video_seconds":12_000_000}},
+        ROUTED_MODEL:{"category":"videos","endpoints":[OPENROUTER,"/fal/api/example/flux-max/text-to-video","/fal/api/example/flux-max/image-to-video"],"prices":{"video_seconds":12_000_000}},
         "ignored":{"category":"text","endpoints":["/text"],"prices":{}},
         TTS_MODEL:{"category":"speech","display_name":"Voice","endpoints":[audio::SPEECH],"prices":{"input_characters":5000},"lowest_prices":{"input_characters":2500}},
         STT_MODEL:{"category":"speech_recognition","display_name":"Scribe","endpoints":[audio::TRANSCRIPTIONS],"prices":{"audio_seconds":10_000}},
@@ -78,6 +84,13 @@ fn speech_model(id: &str) -> Value {
         "speed":{"type":"range","min":0.5,"max":2},
         "voice":{"type":"enum","values":["alice","bob","carol"]}
     });
+    if id == CLONE_MODEL {
+        return json!({"id":id,
+            "input_modalities":[{"type":"text"},
+                {"type":"audio","supported_inputs":{"references":{"type":"integer","min":1,"max":1}}}],
+            "output_modalities":[{"type":"speech","supported_parameters":{
+                "voice":{"type":"enum","values":["alice"],"references":"excluded"}}}]});
+    }
     json!({"id":id,"name":"Example: Voice","description":"Fixture speech model",
         "input_modalities":[{"type":"text","turns":"optional"}],
         "output_modalities":[{"type":"speech","supported_parameters":parameters}],
@@ -204,10 +217,12 @@ impl Fixture {
                             } else if path == format!("{}/models", audio::SPEECH) && auth.is_none()
                             {
                                 json!({"data":[speech_model(TTS_MODEL), speech_model("example/unpriced")]})
-                            } else if path == format!("{}/models/{TTS_MODEL}", audio::SPEECH)
+                            } else if let Some(id) = [TTS_MODEL, CLONE_MODEL]
+                                .into_iter()
+                                .find(|id| path == format!("{}/models/{id}", audio::SPEECH))
                                 && auth.is_none()
                             {
-                                speech_model(TTS_MODEL)
+                                speech_model(id)
                             } else if path.ends_with("/content?t=fixture") && auth.is_none()
                                 || path.ends_with("/content?index=1")
                                     && auth.as_deref() == Some("Bearer fixture-upstream-secret")
@@ -235,7 +250,7 @@ impl Fixture {
                                     Some("invalid edit") => {
                                         code = 400;
                                         json!({"error":{"param":"input_references[0].video_url.url",
-                                            "message":format!("Invalid duration for video_url. Bearer {KEY} data:video/mp4;base64,AAAA"),
+                                            "message":format!("Invalid duration for video_url {SIGNED_URL}. Bearer {KEY} data:video/mp4;base64,AAAA"),
                                             "metadata":{"raw":KEY}}})
                                     }
                                     _ => json!({"id":"job-1","status":"pending"}),
@@ -345,6 +360,16 @@ impl Fixture {
         ensure!(data.get("error").is_none(), "MCP error: {data}");
         Ok(data["result"].clone())
     }
+
+    async fn rejection(&self, server: &RunningServer, tool: &str, args: Value) -> Result<String> {
+        let response = self.call(server, tool, args.clone()).await?;
+        assert_eq!(response["isError"], true, "{tool}: {args}");
+        assert!(!response.to_string().contains("sig="), "{tool}: {args}");
+        let message = response["content"][0]["text"]
+            .as_str()
+            .context("missing error message")?;
+        Ok(message.to_owned())
+    }
 }
 
 impl Drop for Fixture {
@@ -408,7 +433,9 @@ async fn both_providers_fields_and_resume_across_restart() -> Result<()> {
     let models = catalog["structuredContent"]["models"]
         .as_array()
         .context("models")?;
-    assert_eq!(models.len(), 2);
+    assert_eq!(models.len(), 3);
+    let routed = models.iter().find(|m| m["id"] == ROUTED_MODEL);
+    assert_eq!(routed.context("routed")?["provider"], "openrouter");
     let model = models
         .iter()
         .find(|m| m["id"] == OR_MODEL)
@@ -730,7 +757,7 @@ async fn installation_and_catalog_work_without_hub_credentials() -> Result<()> {
             .as_array()
             .context("models")?
             .len(),
-        2
+        3
     );
     let missing = fixture
         .call(
@@ -895,7 +922,9 @@ async fn native_and_python_clients() -> Result<()> {
     assert_eq!(video_bodies.len(), 2);
     assert_eq!(
         video_bodies[0],
-        &json!({"model":OR_MODEL,"prompt":"native client","provider":{"options":{"test":{"seed":0,"flag":false,"values":[null,2.75]}}}})
+        &json!({"model":OR_MODEL,"prompt":"native client",
+            "input_references":[{"type":"video_url","video_url":{"url":"https://example.com/clip.mp4?sig=ab%2Bc"}}],
+            "provider":{"options":{"test":{"seed":0,"flag":false,"values":[null,2.75]}}}})
     );
     assert_eq!(
         video_bodies[1],
@@ -906,7 +935,7 @@ async fn native_and_python_clients() -> Result<()> {
         && r.body["input"] == "python speech"));
     assert!(requests.iter().any(|r| r.method == "POST"
         && r.path == audio::TRANSCRIPTIONS
-        && r.body["model"] == STT_MODEL));
+        && r.body == json!({"model":STT_MODEL,"input_audio":{"url":"https://example.com/audio?sig=ab%2Bc"}})));
     assert!(requests.iter().any(|r| r.method == "POST"
         && r.path == images::IMAGES
         && r.body["prompt"] == "python image"));
@@ -1009,6 +1038,7 @@ fn has_part(directory: &Path) -> bool {
 
 #[test]
 fn downloads_share_one_media_directory() -> Result<()> {
+    let _ = crate::hub::install_crypto_provider();
     let hub = MediaHub::new()?;
     let dir = hub.output_dir.context("Downloads directory")?;
     assert!(dir.ends_with("CoreInfra Media"));
@@ -1046,7 +1076,22 @@ async fn speech_catalog_joins_prices_and_details_validate_the_model() -> Result<
         ]
     );
     let tools = tools["result"]["tools"].as_array().context("tools")?;
-    assert!(tools[1]["inputSchema"]["properties"]["video_path"].is_object());
+    for field in ["image_path", "image_url", "video_path", "video_url"] {
+        assert!(tools[1]["inputSchema"]["properties"][field].is_object());
+    }
+    assert!(tools[6]["inputSchema"]["properties"]["audio_url"].is_object());
+    // The speech tool alone shows a complete, tagged reference entry.
+    assert_eq!(tools[4]["name"], "speech_create");
+    for text in [
+        &tools[4]["description"],
+        &tools[4]["inputSchema"]["properties"]["fields"]["description"],
+    ] {
+        let text = text.as_str().context("text")?;
+        assert!(
+            text.contains(r#"{"type":"input_audio","input_audio":{"url":"https://"#),
+            "{text}"
+        );
+    }
     // Both image tools carry their annotations.
     assert_eq!(tools[7]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[8]["annotations"]["readOnlyHint"], false);
@@ -1084,6 +1129,19 @@ async fn speech_catalog_joins_prices_and_details_validate_the_model() -> Result<
         json!(["alice", "bob", "carol"])
     );
     assert_eq!(detail["max_rub_per_1k_characters"], 5.0);
+    // The detail shows that a model takes reference audio and that this excludes `voice`.
+    let clone = fixture
+        .call(&server, "speech_models", json!({"model":CLONE_MODEL}))
+        .await?["structuredContent"]["model"]
+        .clone();
+    assert_eq!(
+        clone["input_modalities"][1]["supported_inputs"]["references"]["max"],
+        1
+    );
+    assert_eq!(
+        clone["supported_parameters"]["voice"]["references"],
+        "excluded"
+    );
 
     let before = fixture.requests.lock().expect("requests").len();
     for model in [
@@ -1108,8 +1166,9 @@ async fn speech_is_saved_without_overwriting_and_never_streams() -> Result<()> {
     let fixture = Fixture::new().await?;
     let server = fixture.start(Some(key(KEY))).await?;
     let downloads = fixture.dir.path().join("downloads");
+    let references = json!([{"type":"input_audio","input_audio":{"url":SIGNED_URL}}]);
     let args = json!({"model":TTS_MODEL,"input":"Привет","voice":"alice","speed":1.25,
-        "fields":{"instructions":"calm","provider":{"options":{"coreinfra":{"seed":0}}}}});
+        "fields":{"instructions":"calm","provider":{"options":{"coreinfra":{"seed":0}}},"input_references":references}});
     let first =
         fixture.call(&server, "speech_create", args.clone()).await?["structuredContent"].clone();
     let second = fixture.call(&server, "speech_create", args).await?["structuredContent"].clone();
@@ -1155,6 +1214,20 @@ async fn speech_is_saved_without_overwriting_and_never_streams() -> Result<()> {
         .await?["structuredContent"]
         .clone();
     assert_eq!(extension(&unknown_ext), Some("bin"));
+    // A tagged reference URL without a voice, for a model whose references exclude `voice`.
+    let cloned = fixture
+        .call(
+            &server,
+            "speech_create",
+            json!({"model":CLONE_MODEL,"input":"Привет","fields":{"input_references":references}}),
+        )
+        .await?;
+    assert_eq!(extension(&cloned["structuredContent"]), Some("mp3"));
+    assert!(!cloned.to_string().contains("sig="));
+    assert!(
+        posts(&fixture, audio::SPEECH)
+            .contains(&json!({"model":CLONE_MODEL,"input":"Привет","input_references":references}))
+    );
     // Multi-speaker turns serialize into the upstream `input` array.
     let dialogue = fixture
         .call(
@@ -1171,7 +1244,7 @@ async fn speech_is_saved_without_overwriting_and_never_streams() -> Result<()> {
     let bodies = posts(&fixture, audio::SPEECH);
     assert_eq!(
         bodies[0],
-        json!({"instructions":"calm","provider":{"options":{"coreinfra":{"seed":0}}},
+        json!({"instructions":"calm","provider":{"options":{"coreinfra":{"seed":0}}},"input_references":references,
             "model":TTS_MODEL,"input":"Привет","voice":"alice","speed":1.25})
     );
     assert_eq!(
@@ -1343,6 +1416,137 @@ async fn transcription_sends_inline_audio_and_returns_json() -> Result<()> {
 }
 
 #[tokio::test]
+async fn transcription_forwards_audio_url_without_a_media_directory() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    fixture.hub.output_dir = None;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let result = fixture
+        .call(
+            &server,
+            "transcription_create",
+            json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"language":"ru",
+                "fields_json":r#"{"temperature":0}"#}),
+        )
+        .await?;
+    assert_eq!(result["structuredContent"]["text"], "привет");
+    assert!(!result.to_string().contains("sig="));
+    let formatted = fixture
+        .call(
+            &server,
+            "transcription_create",
+            json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"format":"WAV"}),
+        )
+        .await?;
+    assert_eq!(formatted["structuredContent"]["text"], "привет");
+    for invalid in [
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"audio_path":"clip.m4a"}),
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"audio_base64":"AAAA","format":"wav"}),
+        json!({"model":STT_MODEL,"audio_url":"file:///tmp/clip.wav?sig=secret"}),
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"format":"../wav"}),
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"fields":{"input_audio":{}}}),
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"fields":{"audio_url":SIGNED_URL}}),
+        json!({"model":STT_MODEL,"audio_url":SIGNED_URL,"fields":{"format":"wav"}}),
+    ] {
+        fixture
+            .rejection(&server, "transcription_create", invalid)
+            .await?;
+    }
+    assert_eq!(
+        posts(&fixture, audio::TRANSCRIPTIONS),
+        [
+            json!({"model":STT_MODEL,"input_audio":{"url":SIGNED_URL},"language":"ru","temperature":0}),
+            json!({"model":STT_MODEL,"input_audio":{"url":SIGNED_URL,"format":"wav"}}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn media_urls_require_an_absolute_http_url_and_do_not_echo_secrets() -> Result<()> {
+    for url in [SIGNED_URL, "HTTP://example.com:8080/a%20b"] {
+        assert_eq!(media_url(url.into(), "video_url")?, url);
+    }
+    for url in [
+        "",
+        "clip.mp4",
+        "//example.com/clip.mp4",
+        "https:example.com",
+        "https:///clip.mp4",
+        "https://example.com/a b",
+        "https://example.com/\nclip.mp4",
+        "https://example.com:99999/",
+        "https://user:secret@example.com/",
+        "file:///tmp/video.mp4",
+        "data:video/mp4;base64,AAAA",
+    ] {
+        let error = media_url(url.into(), "video_url").expect_err("invalid URL");
+        assert!(error.to_string().contains("video_url"));
+        assert!(!error.to_string().contains("secret"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_create_forwards_urls_to_both_providers_without_fetching_them() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    fixture.hub.output_dir = None;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let media_host = Fixture::new().await?;
+    let frame = format!("{}frame?sig=secret", media_host.hub.origin);
+    // Both frames of a fal-backed model on the OpenRouter route.
+    let two_frames = json!([
+        {"type":"image_url","image_url":{"url":frame},"frame_type":"first_frame"},
+        {"type":"image_url","image_url":{"url":SIGNED_URL},"frame_type":"last_frame"}]);
+    for (args, id) in [
+        (
+            json!({"model":OR_MODEL,"video_url":SIGNED_URL,"fields_json":r#"{"task":"edit","duration":5}"#}),
+            "job-1",
+        ),
+        (json!({"model":OR_MODEL,"image_url":frame}), "job-1"),
+        (
+            json!({"model":FAL_MODEL,"image_url":frame,"fields":{"end_image_url":SIGNED_URL}}),
+            "f-1",
+        ),
+        (
+            json!({"model":ROUTED_MODEL,"prompt":"morph","fields":{"frame_images":two_frames}}),
+            "job-1",
+        ),
+        (
+            json!({"model":ROUTED_MODEL,"prompt":"morph",
+                "fields_json":json!({"frame_images":two_frames}).to_string()}),
+            "job-1",
+        ),
+        (
+            json!({"model":ROUTED_MODEL,"prompt":"animate","image_url":frame}),
+            "job-1",
+        ),
+    ] {
+        let result = fixture.call(&server, "video_create", args).await?;
+        assert_eq!(result["structuredContent"]["job"]["id"], id);
+        assert!(!result.to_string().contains("sig="));
+    }
+    assert_eq!(
+        posts(&fixture, OPENROUTER),
+        [
+            json!({"model":OR_MODEL,"task":"edit","duration":5,
+                "input_references":[{"type":"video_url","video_url":{"url":SIGNED_URL}}]}),
+            json!({"model":OR_MODEL,
+                "frame_images":[{"type":"image_url","image_url":{"url":frame},"frame_type":"first_frame"}]}),
+            json!({"model":ROUTED_MODEL,"prompt":"morph","frame_images":two_frames}),
+            json!({"model":ROUTED_MODEL,"prompt":"morph","frame_images":two_frames}),
+            json!({"model":ROUTED_MODEL,"prompt":"animate",
+                "frame_images":[{"type":"image_url","image_url":{"url":frame},"frame_type":"first_frame"}]}),
+        ]
+    );
+    assert_eq!(
+        posts(&fixture, &format!("{FAL}/{FAL_MODEL}")),
+        [json!({"image_url":frame,"end_image_url":SIGNED_URL})]
+    );
+    assert!(media_host.requests.lock().expect("requests").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()> {
     let fixture = Fixture::new().await?;
     let server = fixture.start(Some(key(KEY))).await?;
@@ -1350,38 +1554,30 @@ async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()
     std::fs::create_dir_all(&downloads)?;
     let path = downloads.join("clip.mp4");
     std::fs::write(&path, MP4)?;
-    let edit = json!({"model":OR_MODEL,"prompt":"restyle","video_path":"clip.mp4",
-        "fields_json":r#"{"task":"edit","duration":5}"#});
-    let reference = json!({"model":OR_MODEL,"video_path":path});
-    for args in [edit, reference] {
+    // An Apple M4V lists an audio brand among its compatible brands and is still a video.
+    let m4v = b"\0\0\0\x20ftypM4V \0\0\0\0M4V M4A mp42isom";
+    std::fs::write(downloads.join("apple.m4v"), m4v)?;
+    for args in [
+        json!({"model":OR_MODEL,"prompt":"restyle","video_path":"clip.mp4",
+            "fields_json":r#"{"task":"edit","duration":5}"#}),
+        json!({"model":OR_MODEL,"video_path":path}),
+        json!({"model":OR_MODEL,"video_path":"apple.m4v"}),
+    ] {
         let result = fixture.call(&server, "video_create", args).await?;
         assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
         assert!(!result.to_string().contains("base64"));
     }
-    let url = format!("data:video/mp4;base64,{}", STANDARD.encode(MP4));
-    let refs = json!([{"type":"video_url","video_url":{"url":url}}]);
+    let refs = |bytes: &[u8]| {
+        let url = format!("data:video/mp4;base64,{}", STANDARD.encode(bytes));
+        json!([{"type":"video_url","video_url":{"url":url}}])
+    };
     assert_eq!(
         posts(&fixture, OPENROUTER),
         [
-            json!({"model":OR_MODEL,"prompt":"restyle","task":"edit","duration":5,"input_references":refs}),
-            json!({"model":OR_MODEL,"input_references":refs}),
+            json!({"model":OR_MODEL,"prompt":"restyle","task":"edit","duration":5,"input_references":refs(MP4)}),
+            json!({"model":OR_MODEL,"input_references":refs(MP4)}),
+            json!({"model":OR_MODEL,"input_references":refs(m4v)}),
         ]
-    );
-    // An Apple M4V lists an audio brand among its compatible brands and is still a video.
-    let m4v = b"\0\0\0\x20ftypM4V \0\0\0\0M4V M4A mp42isom";
-    std::fs::write(downloads.join("apple.m4v"), m4v)?;
-    let result = fixture
-        .call(
-            &server,
-            "video_create",
-            json!({"model":OR_MODEL,"video_path":"apple.m4v"}),
-        )
-        .await?;
-    assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
-    let url = format!("data:video/mp4;base64,{}", STANDARD.encode(m4v));
-    assert_eq!(
-        posts(&fixture, OPENROUTER)[2]["input_references"][0]["video_url"]["url"],
-        url
     );
     Ok(())
 }
@@ -1422,9 +1618,40 @@ async fn video_create_rejects_invalid_files_and_conflicts_before_billing() -> Re
         json!({"model":OR_MODEL,"video_path":"clip.mp4","fields":{"input_references":[]}}),
         json!({"model":OR_MODEL,"fields_json":r#"{"video_path":"clip.mp4"}"#}),
         json!({"model":FAL_MODEL,"video_path":"clip.mp4"}),
+        json!({"model":FAL_MODEL,"video_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","video_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"image_path":"frame.png","image_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_path":"frame.png"}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","image_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"fields":{"input_references":[]}}),
+        json!({"model":OR_MODEL,"fields":{"video_url":SIGNED_URL}}),
+        json!({"model":OR_MODEL,"fields":{"image_url":SIGNED_URL}}),
+        json!({"model":OR_MODEL,"image_url":SIGNED_URL,"fields":{"frame_images":[]}}),
+        json!({"model":FAL_MODEL,"image_url":SIGNED_URL,"fields":{"image_url":SIGNED_URL}}),
+        json!({"model":OR_MODEL,"video_url":"file:///tmp/clip.mp4?sig=secret"}),
+        json!({"model":OR_MODEL,"image_url":"https://?sig=secret"}),
     ] {
-        let response = fixture.call(&server, "video_create", args.clone()).await?;
-        assert_eq!(response["isError"], true, "{args}");
+        fixture.rejection(&server, "video_create", args).await?;
+    }
+    // Hub drops fal's last frame on the OpenRouter route and bills the job without it.
+    let end = json!({"end_image_url":SIGNED_URL});
+    for model in [OR_MODEL, ROUTED_MODEL] {
+        for args in [
+            json!({"model":model,"prompt":"morph","image_url":SIGNED_URL,"fields":end}),
+            json!({"model":model,"prompt":"morph","image_path":"frame.png","fields":end}),
+            json!({"model":model,"prompt":"morph","image_url":SIGNED_URL,"fields_json":end.to_string()}),
+            json!({"model":model,"prompt":"morph","video_url":SIGNED_URL,"fields":end}),
+            json!({"model":model,"prompt":"morph","fields":end}),
+            json!({"model":model,"fields_json":end.to_string()}),
+            json!({"model":model,"prompt":"morph","fields":{"end_image_url":SIGNED_URL,"frame_images":[]}}),
+        ] {
+            let message = fixture.rejection(&server, "video_create", args).await?;
+            assert!(
+                message.contains("fields.frame_images") && message.contains("last_frame"),
+                "{message}"
+            );
+        }
     }
     assert!(
         fixture
@@ -1438,6 +1665,103 @@ async fn video_create_rejects_invalid_files_and_conflicts_before_billing() -> Re
 }
 
 #[tokio::test]
+async fn local_path_arguments_refuse_links_and_keep_drive_paths() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let downloads = fixture.dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let inputs = |path: &str| {
+        [
+            (
+                "video_create",
+                json!({"model":OR_MODEL,"image_path":path}),
+                "image_url",
+            ),
+            (
+                "video_create",
+                json!({"model":FAL_MODEL,"image_path":path}),
+                "image_url",
+            ),
+            (
+                "video_create",
+                json!({"model":OR_MODEL,"video_path":path}),
+                "video_url",
+            ),
+            (
+                "transcription_create",
+                json!({"model":STT_MODEL,"audio_path":path}),
+                "audio_url",
+            ),
+            (
+                "transcription_create",
+                json!({"model":STT_MODEL,"audio_path":path,"format":"mp3"}),
+                "audio_url",
+            ),
+            (
+                "image_create",
+                json!({"model":IMAGE_MODEL,"prompt":"x","reference_paths":[path]}),
+                "references",
+            ),
+        ]
+    };
+
+    let nested = format!("sub/{SIGNED_URL}");
+    for link in [SIGNED_URL, "s3://bucket/a.mp3?sig=secret", nested.as_str()] {
+        for (tool, args, url_argument) in inputs(link) {
+            let message = fixture.rejection(&server, tool, args).await?;
+            assert!(
+                message.ends_with(&format!("Pass a remote link in {url_argument}")),
+                "{tool}: {message}"
+            );
+        }
+    }
+
+    // A foreign drive is a path, but it stays outside the media folder.
+    for (tool, args, _) in inputs("Q://elsewhere/clip.mp4") {
+        let message = fixture.rejection(&server, tool, args).await?;
+        assert!(
+            message.contains("not found") || message.contains("must be inside"),
+            "{tool}: {message}"
+        );
+    }
+
+    // `C://...` is a Windows drive path with a doubled separator, not a link.
+    for path in ["C://Users/me/clip.mp4", "c://clip.mp4", "C:clip.mp4"] {
+        assert!(local_path(path, "Video reference", "video_url").is_ok());
+    }
+    for link in ["C://x/https://example.com/a?sig=secret", "ab://x", "://x"] {
+        assert!(local_path(link, "Video reference", "video_url").is_err());
+    }
+    // A drive path inside the media folder is read.
+    #[cfg(windows)]
+    let inside = {
+        std::fs::write(downloads.join("clip.mp4"), MP4)?;
+        let path = downloads.join("clip.mp4");
+        path.to_str().context("path")?.replacen(r":\", "://", 1)
+    };
+    #[cfg(not(windows))]
+    let inside = {
+        std::fs::create_dir(downloads.join("C:"))?;
+        std::fs::write(downloads.join("C:/clip.mp4"), MP4)?;
+        "C://clip.mp4".to_owned()
+    };
+    assert!(inside.contains("://"), "{inside}");
+    let result = fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":OR_MODEL,"video_path":inside}),
+        )
+        .await?;
+    assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
+    assert_eq!(posts(&fixture, OPENROUTER).len(), 1);
+    let requests = fixture.requests.lock().expect("requests");
+    assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+    drop(requests);
+    Ok(())
+}
+
+#[tokio::test]
 async fn video_rejections_report_only_known_fields_without_retrying() -> Result<()> {
     let fixture = Fixture::new().await?;
     let server = fixture.start(Some(key(KEY))).await?;
@@ -1445,7 +1769,7 @@ async fn video_rejections_report_only_known_fields_without_retrying() -> Result<
         .call(
             &server,
             "video_create",
-            json!({"model":OR_MODEL,"prompt":"invalid edit"}),
+            json!({"model":OR_MODEL,"prompt":"invalid edit","video_url":SIGNED_URL}),
         )
         .await?;
     assert_eq!(result["isError"], true);
@@ -1597,7 +1921,7 @@ async fn images_are_saved_with_their_own_type_and_take_folder_references() -> Re
     }
 
     // References keep their order: a returned absolute path, a relative path and a path in a
-    // subfolder, then inline pictures whose declared type is not trusted and whose base64 wraps.
+    // subfolder, then inline pictures and a signed URL in the order supplied.
     std::fs::create_dir(downloads.join("sub"))?;
     std::fs::write(downloads.join("two.jpg"), JPEG)?;
     std::fs::write(downloads.join("sub/three.webp"), WEBP)?;
@@ -1610,6 +1934,7 @@ async fn images_are_saved_with_their_own_type_and_take_folder_references() -> Re
         "reference_paths":[saved[0]["path"],"two.jpg","sub/three.webp"],
         "references":[
             format!("data:image/png;base64,{}", STANDARD.encode(JPEG)),
+            SIGNED_URL,
             format!("data:image/gif;base64,{head}\n{tail}")
         ]}),
     )
@@ -1624,6 +1949,7 @@ async fn images_are_saved_with_their_own_type_and_take_folder_references() -> Re
                 url("image/jpeg", JPEG),
                 url("image/webp", WEBP),
                 url("image/jpeg", JPEG),
+                {"type":"image_url","image_url":{"url":SIGNED_URL}},
                 url("image/gif", GIF)
             ]}),
         ]
@@ -1671,6 +1997,7 @@ async fn image_refusals_reach_neither_the_images_endpoint_nor_the_media_folder()
     let in_fields = "Pass reference pictures in reference_paths or references, not in fields";
     // A nested wrapper would reach the Hub as an unknown field: a paid request at the defaults.
     let nested = "Put model options directly in fields or fields_json";
+    let svg_uri = format!("data:image/svg+xml;base64,{}", STANDARD.encode(SVG));
     let mut refused = vec![
         (json!({"reference_paths":[outside]}), inside),
         (json!({"reference_paths":["../outside.png"]}), inside),
@@ -1689,9 +2016,19 @@ async fn image_refusals_reach_neither_the_images_endpoint_nor_the_media_folder()
             json!({"references":["data:image/png;base64,not base64!"]}),
             not_uri,
         ),
+        (json!({"references":["file:///elsewhere/a.png"]}), "HTTP"),
+        // Every kind of bad entry in a mixed list is named by the same zero-based address.
         (
-            json!({"references":["https://elsewhere.example/a.png"]}),
-            not_uri,
+            json!({"references":[SIGNED_URL,"file:///elsewhere/a.png"]}),
+            "references[1] must be an HTTP(S) URL",
+        ),
+        (
+            json!({"references":[SIGNED_URL,"data:image/png;base64,not base64!"]}),
+            "data:image/...;base64 URI: references[1]",
+        ),
+        (
+            json!({"references":[SIGNED_URL,svg_uri]}),
+            "PNG, JPEG, WebP or GIF file: references[1]",
         ),
         (
             json!({"references":["data:text/plain;base64,AAAA"]}),

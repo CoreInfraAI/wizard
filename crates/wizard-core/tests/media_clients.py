@@ -105,6 +105,7 @@ def native_client(profile):
         assert shell["exitCode"] == 0 and shell["stdout"].strip() == "False", shell
         result = call("mcpServer/tool/call", {"threadId":thread,"server":"coreinfra_media",
                       "tool":"video_create","arguments":{"model":"example/cinema","prompt":"native client",
+                      "video_url":"https://example.com/clip.mp4?sig=ab%2Bc",
                       "fields":{"provider":{"options":{"test":{"seed":0,"flag":False,"values":[None,2.75]}}}}}})
         assert not result.get("isError"), result
         return result["structuredContent"]["job"]
@@ -124,7 +125,7 @@ async def python_client(profile, existing_job):
         async with Client(streamable_http_client(local["url"], http_client=http)) as wizard:
             assert {t.name for t in (await wizard.list_tools()).tools} == MEDIA_TOOLS
             models = await wizard.call_tool("video_models", {})
-            assert len(models.structured_content["models"]) == 2
+            assert len(models.structured_content["models"]) == 3
             voices = await wizard.call_tool("speech_models", {})
             assert not voices.is_error, voices
             speech = voices.structured_content["models"]
@@ -140,6 +141,10 @@ async def python_client(profile, existing_job):
                 "format": "wav",
             })
             assert not transcript.is_error and transcript.structured_content["text"] == "привет", transcript
+            remote = await wizard.call_tool("transcription_create", {
+                "model": "example/scribe", "audio_url": "https://example.com/audio?sig=ab%2Bc",
+            })
+            assert not remote.is_error and remote.structured_content["text"] == "привет", remote
             painters = await wizard.call_tool("image_models", {})
             assert not painters.is_error, painters
             assert [m["id"] for m in painters.structured_content["models"]] == ["example/paint"], painters

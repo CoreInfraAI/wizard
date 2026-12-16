@@ -65,49 +65,74 @@ struct Create {
     /// First-frame image in the media folder (Downloads/CoreInfra Media): absolute path or
     /// relative to that folder. PNG, JPEG, WebP or GIF.
     image_path: Option<String>,
+    /// HTTP(S) URL of a first-frame image the provider can fetch. Supply only one of
+    /// `image_path`, `image_url`, `video_path` or `video_url`.
+    image_url: Option<String>,
     /// MP4 reference for an `OpenRouter` model that accepts video input (up to 24 MiB).
-    /// Absolute path inside Downloads/CoreInfra Media or relative to it. Omit `image_path` and `fields.input_references`.
+    /// Absolute path inside Downloads/CoreInfra Media or relative to it. Omit `fields.input_references`.
     video_path: Option<String>,
+    /// HTTP(S) URL of a video reference for an `OpenRouter` model that accepts video input.
+    /// The provider fetches the video. Omit `fields.input_references`.
+    video_url: Option<String>,
     /// Extra top-level fields of the provider's JSON body, including model-specific edit options.
     fields: Option<Map<String, Value>>,
     /// Alternative for clients that require fixed object schemas. A JSON object string.
     fields_json: Option<String>,
 }
 
-enum VideoFile {
-    FirstFrame(String),
-    Reference(String),
+enum VideoInput {
+    FirstFrame(VideoSource),
+    Reference(VideoSource),
+}
+
+enum VideoSource {
+    Path(String),
+    Url(String),
 }
 
 impl Create {
-    fn into_body(self) -> Result<(String, Option<VideoFile>, Map<String, Value>)> {
+    fn into_body(self) -> Result<(String, Option<VideoInput>, Map<String, Value>)> {
+        // fal also accepts image_url directly in its request body.
         let mut body = extra_fields(
             self.fields,
             self.fields_json,
-            &["model", "prompt", "image_path", "video_path"],
+            &["model", "prompt", "image_path", "video_path", "video_url"],
         )?;
-        let file = match (self.image_path, self.video_path) {
-            (Some(path), None) => Some(VideoFile::FirstFrame(path)),
-            (None, Some(path)) => Some(VideoFile::Reference(path)),
-            (None, None) => None,
-            (Some(_), Some(_)) => bail!("Use either image_path or video_path"),
+        let input = match (
+            self.image_path,
+            self.image_url,
+            self.video_path,
+            self.video_url,
+        ) {
+            (Some(path), None, None, None) => Some(VideoInput::FirstFrame(VideoSource::Path(path))),
+            (None, Some(url), None, None) => Some(VideoInput::FirstFrame(VideoSource::Url(url))),
+            (None, None, Some(path), None) => Some(VideoInput::Reference(VideoSource::Path(path))),
+            (None, None, None, Some(url)) => Some(VideoInput::Reference(VideoSource::Url(url))),
+            (None, None, None, None) => None,
+            _ => bail!("Use at most one of image_path, image_url, video_path or video_url"),
         };
         ensure!(
             self.prompt.as_ref().is_some_and(|p| !p.trim().is_empty())
-                || file.is_some()
+                || input.is_some()
                 || !body.is_empty(),
             "Provide a prompt or model-specific inputs"
         );
         if let Some(prompt) = self.prompt {
             body.insert("prompt".into(), prompt.into());
         }
-        Ok((self.model, file, body))
+        Ok((self.model, input, body))
     }
 }
 
-impl VideoFile {
-    fn attach(&self, provider: Provider, dir: &Path, body: &mut Map<String, Value>) -> Result<()> {
-        let read = |path: &str, label: &str| {
+impl VideoInput {
+    fn attach(
+        self,
+        provider: Provider,
+        dir: Option<&Path>,
+        body: &mut Map<String, Value>,
+    ) -> Result<()> {
+        let read = |path: &str, label: &str, url_argument: &str| {
+            let dir = dir.context("Downloads directory unavailable")?;
             read_media_file(
                 path,
                 dir,
@@ -115,53 +140,86 @@ impl VideoFile {
                 MAX_INPUT_BYTES,
                 label,
                 &format!("{label} is too large: at most 24 MiB"),
+                url_argument,
             )
         };
         match self {
-            Self::FirstFrame(path) => {
+            Self::FirstFrame(source) => {
                 let field = match provider {
                     Provider::Fal => "image_url",
                     Provider::OpenRouter => "frame_images",
                 };
                 ensure!(
                     !body.contains_key(field),
-                    "Use either image_path or fields.{field}"
+                    "Use only one of image_path, image_url or fields.{field}"
                 );
-                let bytes = read(path, "Video frame image")?;
-                let url = images::data_url(&bytes)
-                    .with_context(|| format!("{}: {path}", images::NOT_AN_IMAGE))?;
+                let url = match source {
+                    VideoSource::Url(url) => media_url(url, "image_url")?,
+                    VideoSource::Path(path) => {
+                        images::data_url(&read(&path, "Video frame image", "image_url")?)
+                            .with_context(|| format!("{}: {path}", images::NOT_AN_IMAGE))?
+                    }
+                };
                 let value = match provider {
                     Provider::Fal => url.into(),
                     Provider::OpenRouter => {
-                        json!([{"type":"image_url","image_url":{"url":url},"frame_type":"first_frame"}])
+                        let mut frame = media_reference("image_url", url);
+                        frame["frame_type"] = "first_frame".into();
+                        Value::Array(vec![frame])
                     }
                 };
                 body.insert(field.into(), value);
             }
-            Self::Reference(path) => {
+            Self::Reference(source) => {
                 ensure!(
                     provider == Provider::OpenRouter,
-                    "video_path requires an OpenRouter model that accepts video references"
+                    "video_path and video_url require an OpenRouter model that accepts video references"
                 );
                 ensure!(
                     !body.contains_key("input_references"),
-                    "Use either video_path or fields.input_references"
+                    "Use only one of video_path, video_url or fields.input_references"
                 );
-                let bytes = read(path, "Video reference")?;
-                ensure!(
-                    is_mp4(&bytes),
-                    "Video reference must be an MP4 file: {path}"
-                );
-                let mut url = String::from("data:video/mp4;base64,");
-                STANDARD.encode_string(bytes, &mut url);
-                // Move the encoded video into the JSON without copying it.
-                let mut reference = json!({"type":"video_url","video_url":{}});
-                reference["video_url"]["url"] = url.into();
+                let url = match source {
+                    VideoSource::Url(url) => media_url(url, "video_url")?,
+                    VideoSource::Path(path) => {
+                        let bytes = read(&path, "Video reference", "video_url")?;
+                        ensure!(
+                            is_mp4(&bytes),
+                            "Video reference must be an MP4 file: {path}"
+                        );
+                        let mut url = String::from("data:video/mp4;base64,");
+                        STANDARD.encode_string(bytes, &mut url);
+                        url
+                    }
+                };
+                let reference = media_reference("video_url", url);
                 body.insert("input_references".into(), Value::Array(vec![reference]));
             }
         }
         Ok(())
     }
+}
+
+/// Move the URL into the `OpenRouter` reference without copying large data URIs.
+fn media_reference(kind: &str, url: String) -> Value {
+    let mut reference = json!({"type": kind});
+    reference[kind]["url"] = url.into();
+    reference
+}
+
+/// Signed URLs can depend on the exact spelling, so return the original string.
+fn media_url(value: String, field: &str) -> Result<String> {
+    ensure!(
+        value.split_once("://").is_some_and(|(scheme, rest)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.starts_with('/')
+                && !rest.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        }) && Url::parse(&value).is_ok_and(|url| {
+            url.has_host() && url.username().is_empty() && url.password().is_none()
+        }),
+        "{field} must be an HTTP(S) URL without a username or password"
+    );
+    Ok(value)
 }
 
 /// Check the MP4 file type box, including compatible brands. Other formats such as
@@ -354,7 +412,7 @@ impl MediaHub {
         key: Option<&MediaKey>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Value> {
-        let (model_id, file, mut body) = input.into_body()?;
+        let (model_id, input, mut body) = input.into_body()?;
         let model = self
             .models()
             .await?
@@ -362,6 +420,15 @@ impl MediaHub {
             .context("Unknown video model. Call video_models for current IDs")?;
         let url = match model.provider {
             Provider::OpenRouter => {
+                ensure!(
+                    !body.contains_key("image_url"),
+                    "Use the image_url argument or fields.frame_images for OpenRouter"
+                );
+                // Hub would drop this fal field and bill a job without the last frame.
+                ensure!(
+                    !body.contains_key("end_image_url"),
+                    "fields.end_image_url is a fal field, and video_models lists this model with the openrouter provider. Pass both frames in fields.frame_images, one with frame_type first_frame and one with last_frame, and omit image_path and image_url"
+                );
                 body.insert("model".into(), model_id.into());
                 self.origin.join(OPENROUTER)?
             }
@@ -370,21 +437,17 @@ impl MediaHub {
                 .join(&format!("{FAL}/{}", fal_model(&model.id)?))?,
         };
         let key = key.context(MISSING_KEY)?;
-        let payload = if let Some(file) = file {
-            let dir = self
-                .output_dir()
-                .context("Downloads directory unavailable")?
-                .to_owned();
-            let provider = model.provider;
-            tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                file.attach(provider, &dir, &mut body)?;
-                Ok(serde_json::to_vec(&body)?)
-            })
-            .await
-            .context("Video request task failed")??
-        } else {
-            serde_json::to_vec(&body)?
-        };
+        // Provider fields can carry large inline data even without a named attachment.
+        let dir = self.output_dir().map(Path::to_owned);
+        let provider = model.provider;
+        let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            if let Some(input) = input {
+                input.attach(provider, dir.as_deref(), &mut body)?;
+            }
+            Ok(serde_json::to_vec(&body)?)
+        })
+        .await
+        .context("Video request task failed")??;
         ensure!(!cancelled(), "{REQUEST_CANCELLED}");
         let req = self
             .client
@@ -690,9 +753,11 @@ fn read_media_file(
     limit: usize,
     label: &str,
     too_large: &str,
+    url_argument: &str,
 ) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
+    local_path(item, label, url_argument)?;
     let inside = || anyhow!("{label}s must be inside {}: {item}", directory.display());
     let path = Path::new(item);
     let relative = [Ok(directory), canonical_dir.as_deref()]
@@ -720,6 +785,20 @@ fn read_media_file(
         .map_err(|error| unreadable_media(&error, item, label))?;
     ensure!(bytes.len() <= limit, "{too_large}");
     Ok(bytes)
+}
+
+/// Refuse a link passed as a local path. Path errors include the filename, and a misplaced
+/// URL may contain a signature. `C://Users/...` is a Windows drive path, not a URL.
+fn local_path(item: &str, label: &str, url_argument: &str) -> Result<()> {
+    let rest = match item.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &item[2..],
+        _ => item,
+    };
+    ensure!(
+        !rest.contains("://"),
+        "{label} requires a local path. Pass a remote link in {url_argument}"
+    );
+    Ok(())
 }
 
 fn unreadable_media(error: &std::io::Error, item: &str, label: &str) -> anyhow::Error {

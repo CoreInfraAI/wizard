@@ -1,9 +1,9 @@
 //! `OpenRouter` speech synthesis and transcription through `CoreInfra` Hub.
-//! Audio files are read only from Wizard's own media folder, or passed inline as base64.
+//! Wizard reads local audio only from its own media folder. The provider fetches remote audio.
 use super::{
     MAX_INPUT_BYTES, MAX_RESPONSE_BYTES, MISSING_KEY, MediaHub, MediaKey, PriceEntry,
-    REQUEST_CANCELLED, content_type, extra_fields, read_json, read_json_response, read_media_file,
-    safe_segment, save_download, send_paid,
+    REQUEST_CANCELLED, content_type, extra_fields, local_path, media_url, read_json,
+    read_json_response, read_media_file, safe_segment, save_download, send_paid,
 };
 use alloc::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -60,13 +60,15 @@ pub(super) struct SpeechCreate {
     input: Option<String>,
     /// Multi-speaker dialogue turns (`[{text, voice, instructions?}]`), when the model supports turns.
     turns: Option<Vec<SpeechTurn>>,
-    /// One of the model's voices from `speech_models` with `model`.
+    /// One of the model's voices from `speech_models` with `model`. Omit with reference audio
+    /// when the model's `voice` parameter has `references` set to `excluded`.
     voice: Option<String>,
     /// Audio format supported by the model, such as `mp3` or `pcm`.
     response_format: Option<String>,
     /// Playback speed within the model's supported range.
     speed: Option<f64>,
-    /// Extra top-level fields of the `OpenRouter` speech JSON body, such as `instructions`.
+    /// Extra top-level fields such as `instructions`. For models that accept reference audio,
+    /// `input_references` takes `[{"type":"input_audio","input_audio":{"url":"https://..."}}]`.
     fields: Option<Map<String, Value>>,
     /// Alternative for clients that require fixed object schemas. A JSON object string.
     fields_json: Option<String>,
@@ -85,14 +87,15 @@ struct TranscriptionModel {
 pub(super) struct TranscriptionCreate {
     /// Transcription model ID from `transcription_models`, such as `openai/whisper-large-v3-turbo`.
     model: String,
-    /// Audio file in the media folder (Downloads/CoreInfra Media): absolute path or relative to
-    /// that folder. Omit when passing `audio_base64`.
+    /// Audio file in the media folder (Downloads/CoreInfra Media), absolute or relative to it.
     audio_path: Option<String>,
-    /// Inline audio encoded as standard base64, without a `data:` prefix. Omit when passing
-    /// `audio_path`.
+    /// HTTP(S) URL the provider can fetch. Supply exactly one of `audio_url`, `audio_path`
+    /// or `audio_base64`.
+    audio_url: Option<String>,
+    /// Inline audio encoded as standard base64, without a `data:` prefix.
     audio_base64: Option<String>,
     /// Audio container format, such as `wav`, `mp3`, `flac`, `m4a`, `ogg`, `webm` or `aac`.
-    /// Optional with `audio_path` when the filename extension names the format.
+    /// Optional for `audio_url` and for `audio_path` when the filename extension names the format.
     format: Option<String>,
     /// ISO-639-1 language of the audio, such as `ru`. Detected when omitted.
     language: Option<String>,
@@ -104,6 +107,12 @@ pub(super) struct TranscriptionCreate {
     fields: Option<Map<String, Value>>,
     /// Alternative for clients that require fixed object schemas. A JSON object string.
     fields_json: Option<String>,
+}
+
+enum AudioSource {
+    Path(String),
+    Url(String),
+    Base64(String),
 }
 
 /// `<author>/<slug>` made of path-safe segments.
@@ -367,25 +376,38 @@ impl MediaHub {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Value> {
         model_id(&input.model)?;
-        let audio_source = match (input.audio_path, input.audio_base64) {
-            (Some(path), None) => Ok(path),
-            (None, Some(inline)) => Err(inline),
-            _ => bail!("Provide either audio_path or audio_base64"),
+        let audio_source = match (input.audio_path, input.audio_url, input.audio_base64) {
+            (Some(path), None, None) => {
+                // Before the format is inferred from what may be a link.
+                local_path(&path, "Audio file", "audio_url")?;
+                AudioSource::Path(path)
+            }
+            (None, Some(url), None) => AudioSource::Url(media_url(url, "audio_url")?),
+            (None, None, Some(inline)) => AudioSource::Base64(inline),
+            _ => bail!("Provide exactly one of audio_path, audio_url or audio_base64"),
         };
         let format = match (input.format, &audio_source) {
-            (Some(format), _) => format.to_ascii_lowercase(),
-            (None, Ok(path)) => Path::new(path)
+            (Some(format), _) => Some(format.to_ascii_lowercase()),
+            (None, AudioSource::Path(path)) => Path::new(path)
                 .extension()
                 .and_then(std::ffi::OsStr::to_str)
-                .map(str::to_ascii_lowercase)
-                .context("Specify the audio container format in format")?,
-            (None, Err(_)) => bail!("Specify the audio container format in format"),
+                .map(str::to_ascii_lowercase),
+            (None, _) => None,
         };
-        ensure!(format_name(&format), "Invalid audio format");
+        if let Some(format) = &format {
+            ensure!(format_name(format), "Invalid audio format");
+        } else {
+            ensure!(
+                matches!(audio_source, AudioSource::Url(_)),
+                "Specify the audio container format in format"
+            );
+        }
         let named = [
             "model",
             "audio_path",
+            "audio_url",
             "audio_base64",
+            "format",
             "input_audio",
             "language",
             "prompt",
@@ -409,19 +431,12 @@ impl MediaHub {
                 body.insert(name.into(), value.into());
             }
         }
-        let dir = if audio_source.is_ok() {
-            Some(
-                self.output_dir()
-                    .context("Downloads directory unavailable")?
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
+        let dir = self.output_dir().map(Path::to_owned);
         let key = key.context(MISSING_KEY)?;
         let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let audio = match audio_source {
-                Ok(path) => {
+            let mut audio = match audio_source {
+                AudioSource::Url(url) => json!({"url":url}),
+                AudioSource::Path(path) => {
                     let dir = dir.context("Downloads directory unavailable")?;
                     let folder = std::fs::canonicalize(&dir);
                     let bytes = read_media_file(
@@ -431,11 +446,12 @@ impl MediaHub {
                         MAX_INPUT_BYTES,
                         "Audio file",
                         "Audio file is too large: at most about 24 MiB",
+                        "audio_url",
                     )?;
                     ensure!(!bytes.is_empty(), "Audio file is empty: {path}");
-                    STANDARD.encode(&bytes)
+                    json!({"data":STANDARD.encode(&bytes)})
                 }
-                Err(inline) => {
+                AudioSource::Base64(inline) => {
                     // Clients often produce data URIs; Hub expects the bare base64 payload.
                     let audio = match inline.split_once(";base64,") {
                         Some((scheme, data)) if scheme.starts_with("data:") => data,
@@ -450,13 +466,13 @@ impl MediaHub {
                         decoded.len() <= MAX_INPUT_BYTES,
                         "Audio file is too large: at most about 24 MiB"
                     );
-                    audio
+                    json!({"data":audio})
                 }
             };
-            body.insert(
-                "input_audio".into(),
-                json!({"data": audio, "format": format}),
-            );
+            if let Some(format) = format {
+                audio["format"] = format.into();
+            }
+            body.insert("input_audio".into(), audio);
             Ok(serde_json::to_vec(&body)?)
         })
         .await

@@ -18,18 +18,31 @@ Upgrading from Wizard 1.0.10: existing `coreinfra_video` registrations, skills a
 
 Each paid request uses the calling agent’s active CoreInfra key, cached in memory on startup and after applying settings. Media tools do not issue keys or use the selected Wizard account. Wizard keeps no job table or MCP session. All files are written to **Downloads/CoreInfra Media**; callers cannot choose the path. Repeating a paid submission after a network timeout can incur another charge, so the tools never retry it automatically.
 
+For remote inputs, use a direct HTTP or HTTPS URL without an embedded username or password. Wizard and Hub forward the URL unchanged, including signed query parameters. The provider downloads the media and determines which formats and sizes it accepts. Keep signed links private and valid until the provider has fetched the input.
+
 ### Video
 
-`video_models` returns the public catalog, prices in RUB per second and `output_dir`. `video_create` submits one paid job. For local inputs, put the file in `output_dir` (**Downloads/CoreInfra Media**) and use an absolute path or a path relative to that folder. Each file can be up to 24 MiB.
+`video_models` returns the public catalog, prices in RUB per second and `output_dir`. `video_create` submits one paid job. You can supply one first frame or one video reference. For local files up to 24 MiB, use an absolute path inside `output_dir` (**Downloads/CoreInfra Media**) or a path relative to it.
 
-- For image-to-video, pass a PNG, JPEG, WebP or GIF in `image_path`, or pass inline data URIs via `fields`.
-- For an OpenRouter model that supports video references, pass an MP4 in `video_path`. Wizard encodes the file as a `data:video/mp4;base64,…` URI in `input_references[0].video_url.url`. Omit `image_path` and `fields.input_references`. Pass any model-specific edit options in `fields`.
+- For image-to-video, pass a first-frame URL in `image_url` or a local PNG, JPEG, WebP or GIF in `image_path`. Wizard sets `frame_images` for OpenRouter or `image_url` for fal.
+- For a first and a last frame, follow the `provider` that `video_models` returns for the model. With `openrouter`, pass both in `fields.frame_images` with `frame_type` `first_frame` and `last_frame` and omit `image_path` and `image_url`. With `fal`, pass the last frame in `fields.end_image_url`. Wizard rejects `fields.end_image_url` for an `openrouter` model because Hub would drop the last frame and still bill the job.
+- For an OpenRouter model that supports video references, use `video_url` or pass a local MP4 in `video_path`. Wizard sets `input_references[0].video_url.url` to the URL or to a `data:video/mp4;base64,…` URI for the local file. Omit `fields.input_references`. Pass any model-specific edit options in `fields`.
+
+```json
+{
+  "model": "<model ID from video_models>",
+  "prompt": "Change the lighting to dusk",
+  "video_url": "https://example.com/clip.mp4"
+}
+```
 
 Save the full returned `job` object and pass it to `video_result` to poll, including after restarting Wizard. The original Hub and key must still be available. A completed download returns a local MP4 in **Downloads/CoreInfra Media**. Use `download: false` to poll without creating a file. fal also returns its signed result URL in this mode. A job records the key fingerprint, provider, model and upstream ID; polling with a different key is rejected. When OpenRouter rejects a request with HTTP 400 or 422, the error names the known parameters that the response mentions, never the response text.
 
 ### Speech
 
 `speech_models` lists OpenRouter speech models with output formats, voice counts, speed ranges, supported parameters and RUB per 1,000 characters. Pass `model` to get the full voice list, `input_modalities` (including multi-speaker `turns` support) and parameter schema before synthesis. `speech_create` makes one paid request (with either `input` text or multi-speaker `turns`) and saves `speech-<random>.<ext>`, returning `{path, content_type, size_bytes}`. Prefer `mp3`; `pcm` is raw headerless audio. Streaming is not supported.
+
+When the model's `input_modalities` list audio references, `fields.input_references` can contain an entry such as `{"type":"input_audio","input_audio":{"url":"https://example.com/sample.wav"}}`. Omit any parameter marked `"references": "excluded"` in `supported_parameters`. This can include `voice`.
 
 ```json
 {
@@ -43,7 +56,13 @@ Save the full returned `job` object and pass it to `video_result` to poll, inclu
 
 ### Transcription
 
-`transcription_models` lists models with RUB per minute and `output_dir`. `transcription_create` reads an audio file from **Downloads/CoreInfra Media** via `audio_path` (absolute or relative to that folder; `format` is optional when the filename extension names it) or accepts inline base64 in `audio_base64` with its container in `format` (`wav`, `mp3`, `flac`, `m4a`, `ogg`, `webm`, `aac`). Wizard reads only that folder. Keep the audio under about 24 MiB. The result is the Hub JSON (`text`, optional `segments`/`words`, and `usage.cost_rub`) for `response_format` `json` or `verbose_json`.
+`transcription_models` lists models with RUB per minute and `output_dir`. Give `transcription_create` exactly one audio source.
+
+- `audio_url` takes a direct HTTP(S) URL. Wizard sends it as `input_audio.url`. No `format` is required.
+- `audio_path` takes an absolute or relative path inside **Downloads/CoreInfra Media**. Wizard infers `format` from the filename extension when available.
+- `audio_base64` takes inline base64. Set `format` to the container, such as `wav`, `mp3`, `flac`, `m4a`, `ogg`, `webm` or `aac`.
+
+Keep local and inline audio under about 24 MiB. Remote audio in `audio_url` has no Wizard size limit. The provider downloads the recording and decides which sizes and lengths it accepts. A long recording may cost more than the amount Hub reserves when the request starts. The result is the Hub JSON (`text`, optional `segments`/`words`, and `usage.cost_rub`) for `response_format` `json` or `verbose_json`.
 
 ```json
 {
@@ -63,7 +82,7 @@ Save the full returned `job` object and pass it to `video_result` to poll, inclu
 
 Hub image generation is billed, while the image generation of the user’s subscription is not. The Hub tools therefore stay below the image tool a client already has. When the client generates images through the user’s plan, use them only for an image the user asks from CoreInfra or Hub, a named Hub image model, or Hub image models and prices. If the client’s own tool fails or refuses, the agent says what the Hub can do and waits for the user’s yes. Where the client has no image tool of its own (Claude Code, Claude Desktop, Codex in «API-доступ»), a plain image request uses the Hub tool. The rule is wording only: every agent and mode gets it in the tool description, and each skill text repeats it.
 
-To edit, put the reference pictures in **Downloads/CoreInfra Media** and pass their paths in `reference_paths`, absolute or relative to that folder; the agent may copy a picture there itself. Small pictures can also go inline in `references` as `data:image/...;base64,...` URIs. References must be PNG, JPEG, WebP or GIF and take at most about 24 MiB together. Wizard reads only that folder.
+For edits, `references` takes direct HTTP(S) URLs and inline `data:image/...;base64,...` URIs in any order. For local pictures, use `reference_paths` with absolute or relative paths inside **Downloads/CoreInfra Media**. Wizard sends local pictures first, followed by `references` in the order supplied. Local and inline pictures must be PNG, JPEG, WebP or GIF and take at most about 24 MiB together.
 
 A call may block for minutes: Wizard gives up 180 s after each Hub request it makes, and a generation that takes longer may be billed and is not saved. The agent is then told that the outcome is uncertain and must not submit again automatically.
 
@@ -87,14 +106,17 @@ The Claude Code E2E in the Linux, macOS and Windows CI matrix configures a fresh
 
 ### Custom fields
 
-Put provider-specific JSON in `fields`. Wizard merges its entries into the top level of the outgoing JSON body and preserves nested objects, arrays, numbers, booleans and nulls. For clients that cannot express open-ended object arguments, `fields_json` accepts the same object as a JSON string. Use one representation per request. Named tool arguments (such as `model`, `prompt`, `input`, `voice`) are reserved and must not be repeated inside `fields`. The destination, authentication and HTTP headers are controlled by Wizard.
+Put provider-specific JSON in `fields`. Wizard merges its entries into the top level of the outgoing JSON body and preserves nested objects, arrays, numbers, booleans and nulls. For clients that cannot express open-ended object arguments, `fields_json` accepts the same object as a JSON string. Use one representation per request. Keep named arguments such as `model`, `prompt`, `input` and `voice` outside `fields`. The destination, authentication and HTTP headers are controlled by Wizard.
 
 ```json
 {
-  "model": "blackforestlabs/flux-3-max/image-to-video",
+  "model": "<model ID that video_models lists with provider openrouter>",
   "prompt": "The paper boat drifts downstream",
   "fields": {
-    "image_url": "data:image/png;base64,<encoded first frame>",
+    "frame_images": [
+      {"type": "image_url", "image_url": {"url": "https://example.com/first.png"}, "frame_type": "first_frame"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,<encoded last frame>"}, "frame_type": "last_frame"}
+    ],
     "duration": 5,
     "seed": 0,
     "generate_audio": false
@@ -102,7 +124,7 @@ Put provider-specific JSON in `fields`. Wizard merges its entries into the top l
 }
 ```
 
-For OpenRouter, put per-provider options under `fields.provider.options` and inline frame images under `fields.frame_images`. The Hub strips other OpenRouter routing options and `callback_url`. fal accepts inline `image_url` and `end_image_url` and uses polling for job status. The MCP request body limit is 32 MiB including base64 encoding. The Hub and model determine which fields they honor. [OpenRouter media](https://coreinfra.ru/docs/use/openrouter) · [fal queue](https://coreinfra.ru/docs/use/fal)
+Use the field names of the `provider` that `video_models` returns for the model and take model IDs from that catalog. For `openrouter`, put per-provider options under `fields.provider.options` and frame URLs or data URIs under `fields.frame_images`. Omit `image_path` and `image_url` when supplying `fields.frame_images`. Hub strips other OpenRouter routing options and `callback_url`. For `fal`, `fields.image_url` and `fields.end_image_url` take URLs or data URIs. Omit `image_path` and `image_url` when supplying `fields.image_url`. fal uses polling for job status. The MCP request body limit is 32 MiB including base64 encoding. The Hub and model determine which fields they honor. [OpenRouter media](https://coreinfra.ru/docs/use/openrouter) · [fal queue](https://coreinfra.ru/docs/use/fal)
 
 The [client compatibility test](crates/wizard-core/tests/media_clients.py) includes a Python SDK 2.x example using `streamable_http_client`. To repeat the end-to-end test, set `WIZARD_VIDEO_TEST_PYTHON` to a Python with `mcp` 2.x installed and `WIZARD_VIDEO_TEST_CODEX` to a Codex executable. Run `cargo test -p wizard-core native_and_python_clients -- --ignored --nocapture`. All submissions in this test go to its temporary local Hub.
 
