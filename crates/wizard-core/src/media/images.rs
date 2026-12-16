@@ -2,7 +2,7 @@
 //! pictures only from its own media folder.
 use super::{
     MAX_INPUT_BYTES, MISSING_KEY, MediaHub, MediaKey, PriceEntry, REQUEST_CANCELLED, extra_fields,
-    read_body, read_media_file, send_paid,
+    media_reference, media_url, read_body, read_media_file, send_paid,
 };
 use alloc::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -39,7 +39,8 @@ pub(super) struct ImageCreate {
     /// relative to that folder. PNG, JPEG, WebP or GIF.
     #[serde(default)]
     reference_paths: Vec<String>,
-    /// Small reference pictures as inline `data:image/...;base64,...` URIs.
+    /// HTTP(S) URLs the provider can fetch or inline `data:image/...;base64,...` URIs.
+    /// These follow `reference_paths` in the order supplied.
     #[serde(default)]
     references: Vec<String>,
     /// Number of images, 1 to 4. Each is billed, and all must fit one response of 64 MiB.
@@ -135,10 +136,10 @@ impl MediaHub {
 
         // The proxy daemon runs on one thread: file, base64 and JSON work runs off it.
         let paths = input.reference_paths;
-        let inline = input.references;
+        let references = input.references;
         let dir = directory.clone();
         let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let references = reference_images(&paths, inline, &dir)?;
+            let references = reference_images(&paths, references, &dir)?;
             // Before billing, prove that the image can be saved: macOS may deny Downloads.
             std::fs::create_dir_all(&dir)
                 .and_then(|()| tempfile::tempfile_in(&dir))
@@ -156,7 +157,7 @@ impl MediaHub {
             if !references.is_empty() {
                 let references = references
                     .into_iter()
-                    .map(|url| json!({"type":"image_url","image_url":{"url":url}}))
+                    .map(|url| media_reference("image_url", url))
                     .collect();
                 body.insert("input_references".into(), Value::Array(references));
             }
@@ -187,11 +188,10 @@ impl MediaHub {
     }
 }
 
-/// The reference pictures as data URLs built from the bytes Wizard read: the files first, in the
-/// order given, then the inline pictures.
+/// Files first, then remote and inline references. Only decoded bytes count toward the limit.
 fn reference_images(
     paths: &[String],
-    inline: Vec<String>,
+    references: Vec<String>,
     directory: &Path,
 ) -> Result<Vec<String>> {
     let mut urls = Vec::new();
@@ -205,12 +205,18 @@ fn reference_images(
             MAX_INPUT_BYTES - total,
             "Reference image",
             TOO_LARGE_REFERENCES,
+            "references",
         )?;
         total += bytes.len();
         urls.push(data_url(&bytes).with_context(|| format!("{NOT_AN_IMAGE}: {item}"))?);
     }
-    for (index, uri) in inline.into_iter().enumerate() {
-        let name = format!("inline reference {}", index + 1);
+    for (index, uri) in references.into_iter().enumerate() {
+        // The same zero-based address for every kind of entry.
+        let name = format!("references[{index}]");
+        if !uri.starts_with("data:") {
+            urls.push(media_url(uri, &name)?);
+            continue;
+        }
         let bytes = uri
             .strip_prefix("data:image/")
             .and_then(|rest| rest.split_once(";base64,"))
