@@ -11,6 +11,7 @@ pub mod stdio;
 
 use alloc::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use core::{
     net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
@@ -64,30 +65,133 @@ struct Create {
     /// First-frame image in the media folder (Downloads/CoreInfra Media): absolute path or
     /// relative to that folder. PNG, JPEG, WebP or GIF.
     image_path: Option<String>,
-    /// Extra top-level fields of the provider's JSON body, including inline image inputs.
+    /// MP4 reference for an `OpenRouter` model that accepts video input (up to 24 MiB).
+    /// Absolute path inside Downloads/CoreInfra Media or relative to it. Omit `image_path` and `fields.input_references`.
+    video_path: Option<String>,
+    /// Extra top-level fields of the provider's JSON body, including model-specific edit options.
     fields: Option<Map<String, Value>>,
     /// Alternative for clients that require fixed object schemas. A JSON object string.
     fields_json: Option<String>,
 }
 
+enum VideoFile {
+    FirstFrame(String),
+    Reference(String),
+}
+
 impl Create {
-    fn into_body(self) -> Result<(String, Option<String>, Map<String, Value>)> {
+    fn into_body(self) -> Result<(String, Option<VideoFile>, Map<String, Value>)> {
         let mut body = extra_fields(
             self.fields,
             self.fields_json,
-            &["model", "prompt", "image_path"],
+            &["model", "prompt", "image_path", "video_path"],
         )?;
+        let file = match (self.image_path, self.video_path) {
+            (Some(path), None) => Some(VideoFile::FirstFrame(path)),
+            (None, Some(path)) => Some(VideoFile::Reference(path)),
+            (None, None) => None,
+            (Some(_), Some(_)) => bail!("Use either image_path or video_path"),
+        };
         ensure!(
             self.prompt.as_ref().is_some_and(|p| !p.trim().is_empty())
-                || self.image_path.is_some()
+                || file.is_some()
                 || !body.is_empty(),
             "Provide a prompt or model-specific inputs"
         );
         if let Some(prompt) = self.prompt {
             body.insert("prompt".into(), prompt.into());
         }
-        Ok((self.model, self.image_path, body))
+        Ok((self.model, file, body))
     }
+}
+
+impl VideoFile {
+    fn attach(&self, provider: Provider, dir: &Path, body: &mut Map<String, Value>) -> Result<()> {
+        let read = |path: &str, label: &str| {
+            read_media_file(
+                path,
+                dir,
+                &std::fs::canonicalize(dir),
+                MAX_INPUT_BYTES,
+                label,
+                &format!("{label} is too large: at most 24 MiB"),
+            )
+        };
+        match self {
+            Self::FirstFrame(path) => {
+                let field = match provider {
+                    Provider::Fal => "image_url",
+                    Provider::OpenRouter => "frame_images",
+                };
+                ensure!(
+                    !body.contains_key(field),
+                    "Use either image_path or fields.{field}"
+                );
+                let bytes = read(path, "Video frame image")?;
+                let url = images::data_url(&bytes)
+                    .with_context(|| format!("{}: {path}", images::NOT_AN_IMAGE))?;
+                let value = match provider {
+                    Provider::Fal => url.into(),
+                    Provider::OpenRouter => {
+                        json!([{"type":"image_url","image_url":{"url":url},"frame_type":"first_frame"}])
+                    }
+                };
+                body.insert(field.into(), value);
+            }
+            Self::Reference(path) => {
+                ensure!(
+                    provider == Provider::OpenRouter,
+                    "video_path requires an OpenRouter model that accepts video references"
+                );
+                ensure!(
+                    !body.contains_key("input_references"),
+                    "Use either video_path or fields.input_references"
+                );
+                let bytes = read(path, "Video reference")?;
+                ensure!(
+                    is_mp4(&bytes),
+                    "Video reference must be an MP4 file: {path}"
+                );
+                let mut url = String::from("data:video/mp4;base64,");
+                STANDARD.encode_string(bytes, &mut url);
+                // Move the encoded video into the JSON without copying it.
+                let mut reference = json!({"type":"video_url","video_url":{}});
+                reference["video_url"]["url"] = url.into();
+                body.insert("input_references".into(), Value::Array(vec![reference]));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the MP4 file type box, including compatible brands. Other formats such as
+/// AVIF and M4A also start with an `ftyp` box; they are told apart by the major brand only,
+/// because real videos (Apple M4V) list audio brands as compatible.
+fn is_mp4(bytes: &[u8]) -> bool {
+    let Some((size, rest)) = bytes.split_first_chunk::<4>() else {
+        return false;
+    };
+    let size = u32::from_be_bytes(*size) as usize;
+    if !rest.starts_with(b"ftyp") || size < 16 || size > bytes.len() {
+        return false;
+    }
+    // Major brand, four bytes of minor version, then compatible brands.
+    let ([major, _, compatible @ ..], []) = bytes[8..size].as_chunks::<4>() else {
+        return false;
+    };
+    !matches!(major, b"avif" | b"avis" | b"M4A " | b"M4B ")
+        && core::iter::once(major).chain(compatible).any(|brand| {
+            matches!(
+                brand,
+                b"isom"
+                    | [b'i', b's', b'o', b'2'..=b'9']
+                    | b"mp41"
+                    | b"mp42"
+                    | b"avc1"
+                    | b"M4V "
+                    | b"dash"
+            )
+        })
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -250,7 +354,7 @@ impl MediaHub {
         key: Option<&MediaKey>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Value> {
-        let (model_id, image_path, mut body) = input.into_body()?;
+        let (model_id, file, mut body) = input.into_body()?;
         let model = self
             .models()
             .await?
@@ -266,45 +370,14 @@ impl MediaHub {
                 .join(&format!("{FAL}/{}", fal_model(&model.id)?))?,
         };
         let key = key.context(MISSING_KEY)?;
-        let payload = if let Some(image_path) = image_path {
-            match model.provider {
-                Provider::Fal => ensure!(
-                    !body.contains_key("image_url"),
-                    "Pass the image in either image_path or fields.image_url"
-                ),
-                Provider::OpenRouter => ensure!(
-                    !body.contains_key("frame_images"),
-                    "Pass the image in either image_path or fields.frame_images"
-                ),
-            }
+        let payload = if let Some(file) = file {
             let dir = self
                 .output_dir()
                 .context("Downloads directory unavailable")?
                 .to_owned();
             let provider = model.provider;
             tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                let folder = std::fs::canonicalize(&dir);
-                let bytes = read_media_file(
-                    &image_path,
-                    &dir,
-                    &folder,
-                    MAX_INPUT_BYTES,
-                    "Video frame image",
-                    "Video frame image is too large: at most about 24 MiB",
-                )?;
-                let url = images::data_url(&bytes)
-                    .with_context(|| format!("{}: {image_path}", images::NOT_AN_IMAGE))?;
-                match provider {
-                    Provider::Fal => {
-                        body.insert("image_url".into(), url.into());
-                    }
-                    Provider::OpenRouter => {
-                        body.insert(
-                            "frame_images".into(),
-                            json!([{"type":"image_url","image_url":{"url":url},"frame_type":"first_frame"}]),
-                        );
-                    }
-                }
+                file.attach(provider, &dir, &mut body)?;
                 Ok(serde_json::to_vec(&body)?)
             })
             .await
@@ -469,14 +542,67 @@ async fn send_paid(request: RequestBuilder, rejected: &str, uncertain: &str) -> 
         anyhow::Error::msg(cause).context(uncertain.to_owned())
     })?;
     if let Err(error) = hub_status(&response) {
-        let text = if response.status().is_client_error() {
-            rejected
-        } else {
-            uncertain
-        };
-        return Err(error.context(text.to_owned()));
+        if !response.status().is_client_error() {
+            return Err(error.context(uncertain.to_owned()));
+        }
+        if response.url().path() == OPENROUTER
+            && matches!(response.status().as_u16(), 400 | 422)
+            // The body is only a hint: do not let a stalled one delay a known rejection.
+            && let Ok(Ok(bytes)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_body(response, 16 * 1024, "error"),
+            )
+            .await
+            && let Some(fields) = video_error_fields(&bytes)
+        {
+            return Err(error.context(format!("{rejected} (error mentions {fields})")));
+        }
+        return Err(error.context(rejected.to_owned()));
     }
     Ok(response)
+}
+
+/// Only report known parameter names. Even a JSON error message can echo credentials,
+/// prompts or inline media, so never return text from the response.
+fn video_error_fields(bytes: &[u8]) -> Option<String> {
+    const FIELDS: &[&str] = &[
+        "input_references",
+        "video_url",
+        "frame_images",
+        "image_url",
+        "previous_job_id",
+        "task",
+        "duration",
+        "aspect_ratio",
+        "resolution",
+        "size",
+        "generate_audio",
+        "seed",
+        "prompt",
+        "model",
+    ];
+    // Ordinary English words: reported only when the error names them as its parameter.
+    const WORDS: &[&str] = &["task", "size", "prompt", "model"];
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    let error = &body["error"];
+    let mut fields = Vec::new();
+    for (text, free) in [
+        (&error["param"], false),
+        (error, true),
+        (&error["message"], true),
+        (&error["metadata"]["raw"], true),
+    ] {
+        let Some(text) = text.as_str() else { continue };
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if let Some(&field) = FIELDS.iter().find(|field| field.eq_ignore_ascii_case(word))
+                && !(free && WORDS.contains(&field))
+                && !fields.contains(&field)
+            {
+                fields.push(field);
+            }
+        }
+    }
+    (!fields.is_empty()).then(|| fields.join(", "))
 }
 
 /// The error of a non-success answer. Never reads the body.
@@ -496,7 +622,6 @@ fn hub_status(response: &Response) -> Result<()> {
             status.as_u16()
         );
     }
-    // Error bodies are not shown: they may echo request credentials.
     bail!("CoreInfra Hub returned HTTP {}", status.as_u16())
 }
 
