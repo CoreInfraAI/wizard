@@ -2,6 +2,10 @@
 
 An application for configuring agents to use CoreInfra.
 
+Linux x86_64 releases include signed DEB and RPM packages. [Verify the Linux
+packages and import the RPM public key](crates/wizard-gui/linux/README.md)
+before the first installation or automatic RPM update.
+
 ## Media in ChatGPT Work, Codex and Claude Code
 
 Enable **Подключить `coreinfra-media` для видео, изображений, озвучки и распознавания речи** under **Дополнительные модели** on the agent’s page and apply the change. One switch connects video generation, image generation, speech synthesis (TTS) and transcription (STT). Ask for a video, an image, a voiceover or a transcript in a new ChatGPT Work or Codex chat, or invoke `$coreinfra-video`, `$coreinfra-image`, `$coreinfra-speech` or `$coreinfra-transcription`.
@@ -155,7 +159,8 @@ The generated files are located at these paths relative to the repository root:
 
 `*` represents the filename, which depends on the application version and architecture.
 
-See the [Windows release signing instructions](crates/wizard-gui/windows/README.md#windows-release-signing).
+See the release signing instructions for [Linux](crates/wizard-gui/linux/README.md#release-signing)
+and [Windows](crates/wizard-gui/windows/README.md#windows-release-signing).
 
 ### Working on the interface on macOS
 

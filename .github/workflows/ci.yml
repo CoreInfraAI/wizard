@@ -33,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libwebkit2gtk-4.1-dev rpm gsettings-desktop-schemas
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev binutils gnupg rpm gsettings-desktop-schemas
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
