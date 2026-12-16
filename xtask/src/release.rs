@@ -15,10 +15,21 @@ use std::{
     process::Command,
 };
 
+const LINUX_PUBLIC_KEY: &str = "CoreInfra-Wizard-linux.asc";
+
+fn linux_fingerprint() -> Result<String> {
+    let fingerprint = required_env("LINUX_SIGNING_KEY_FINGERPRINT")?;
+    if fingerprint.len() != 40 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("LINUX_SIGNING_KEY_FINGERPRINT must be a full OpenPGP v4 fingerprint");
+    }
+    Ok(fingerprint.to_ascii_uppercase())
+}
+
 /// Finds or creates the draft release used by the release workflow.
 pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
     let repository = required_env("GITHUB_REPOSITORY")?;
     let commit = required_env("GITHUB_SHA")?;
+    let fingerprint = linux_fingerprint()?;
     let version = if dev {
         dev_tag::get_or_create(&repository, &commit)?
     } else {
@@ -41,6 +52,16 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
         }
         if release["prerelease"].as_bool() != Some(dev) {
             bail!("release {tag} has an unexpected prerelease status");
+        }
+        if !release["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&fingerprint)
+        {
+            bail!(
+                "draft release {tag} does not list Linux signing key fingerprint {fingerprint}; \
+                 delete the draft or correct its notes"
+            );
         }
         release["id"]
             .as_u64()
@@ -75,6 +96,14 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
             let url = release_asset_url(&repository, &tag, &format!("{release_name}-{suffix}"));
             writeln!(body, "| {platform} | {architecture} | [{label}]({url}) |")?;
         }
+        let key_url = release_asset_url(&repository, &tag, LINUX_PUBLIC_KEY);
+        writeln!(
+            body,
+            "\nLinux packages use this [OpenPGP public key]({key_url}) with fingerprint `{fingerprint}`. \
+             Before installing or updating an RPM, verify the fingerprint and run \
+             `sudo rpmkeys --import {LINUX_PUBLIC_KEY}` once. \
+             [Verification instructions](https://github.com/{repository}/blob/{tag}/crates/wizard-gui/linux/README.md)"
+        )?;
         create_github_release(
             &repository,
             &tag,
@@ -226,11 +255,22 @@ fn dmg_name(release_name: &str, arch: &str) -> String {
 
 const TAURI_CLI: &str = "wizard-ui/node_modules/@tauri-apps/cli/tauri.js";
 
-fn build_config(dev_version: Option<&semver::Version>) -> String {
+fn updater_key(config: &Value, dev: bool) -> Result<&str> {
+    if dev {
+        return Ok(DEV_PUBLIC_KEY);
+    }
+    config["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .context("tauri.conf.json updater pubkey must be a string")
+}
+
+fn build_config(dev_version: Option<&semver::Version>, platform: &str) -> String {
+    // Linux packages get updater signatures after both native signatures are complete.
+    let create_updater_artifacts = platform != "linux";
     match dev_version {
         Some(version) => json!({
             "version": version.to_string(),
-            "bundle": { "createUpdaterArtifacts": true },
+            "bundle": { "createUpdaterArtifacts": create_updater_artifacts },
             "plugins": {
                 "updater": {
                     "endpoints": [DEV_HUB_ENDPOINT, DEV_ENDPOINT],
@@ -239,28 +279,40 @@ fn build_config(dev_version: Option<&semver::Version>) -> String {
             },
         }),
         None => json!({
-            "bundle": { "createUpdaterArtifacts": true },
+            "bundle": { "createUpdaterArtifacts": create_updater_artifacts },
         }),
     }
     .to_string()
 }
 
-// The workflow builds xtask before exposing the signing key. Remove the key
-// from the Tauri build process, including its frontend hook and Rust build.
-// Only the separate bundling process receives the key.
+fn remove_linux_signing_env(command: &mut Command) {
+    command
+        .env_remove("LINUX_SIGNING_PRIVATE_KEY")
+        .env_remove("LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE")
+        .env_remove("TAURI_SIGNING_RPM_KEY")
+        .env_remove("TAURI_SIGNING_RPM_KEY_PASSPHRASE");
+}
+
+fn remove_updater_signing_env(command: &mut Command) {
+    command
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY")
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
+        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PATH")
+        .env_remove("TAURI_PRIVATE_KEY")
+        .env_remove("TAURI_PRIVATE_KEY_PASSWORD")
+        .env_remove("TAURI_PRIVATE_KEY_PATH");
+}
+
+// Keep signing credentials out of the frontend hook and Rust build.
 fn compile_app(paths: &Paths, target: &str, build_config: &str) -> Result<()> {
     let mut build_command = clean_build_command("node");
     build_command
         .arg(TAURI_CLI)
         .args(["build", "--target", target, "--no-bundle"])
         .args(["--config", build_config])
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY")
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
-        .env_remove("TAURI_SIGNING_PRIVATE_KEY_PATH")
-        .env_remove("TAURI_PRIVATE_KEY")
-        .env_remove("TAURI_PRIVATE_KEY_PASSWORD")
-        .env_remove("TAURI_PRIVATE_KEY_PATH")
         .current_dir(&paths.wizard);
+    remove_linux_signing_env(&mut build_command);
+    remove_updater_signing_env(&mut build_command);
     apple::remove_env(&mut build_command);
     require_success(build_command.status()?, "tauri build")
 }
@@ -268,7 +320,7 @@ fn compile_app(paths: &Paths, target: &str, build_config: &str) -> Result<()> {
 /// Compiles the stable Windows application so that it can be Authenticode-signed
 /// before `release-build --prebuilt` bundles it.
 pub(crate) fn compile_windows(paths: &Paths, target: &str) -> Result<()> {
-    compile_app(paths, target, &build_config(None))?;
+    compile_app(paths, target, &build_config(None, "windows"))?;
     let executable = paths
         .workspace
         .join("target")
@@ -313,6 +365,10 @@ pub(crate) fn build(
 
     // Validate this before the expensive build, but never pass it to the build process.
     drop(required_env("TAURI_SIGNING_PRIVATE_KEY")?);
+    if platform == "linux" {
+        drop(required_env("LINUX_SIGNING_PRIVATE_KEY")?);
+        linux_fingerprint()?;
+    }
     let apple_credentials = if let Some(notarize_dir) = notarize_dir {
         if platform != "darwin" {
             bail!("--notarize-dir is only supported for macOS targets");
@@ -331,13 +387,7 @@ pub(crate) fn build(
     let product_name = config["productName"]
         .as_str()
         .context("tauri.conf.json productName must be a string")?;
-    let updater_public_key = if dev {
-        DEV_PUBLIC_KEY
-    } else {
-        config["plugins"]["updater"]["pubkey"]
-            .as_str()
-            .context("tauri.conf.json updater pubkey must be a string")?
-    };
+    let updater_public_key = updater_key(&config, dev)?;
 
     let bundle_dir = paths
         .workspace
@@ -358,7 +408,7 @@ pub(crate) fn build(
         "windows" => &[&["nsis"]],
         _ => bail!("unsupported release target: {target}"),
     };
-    let build_config = build_config(dev.then_some(&version));
+    let build_config = build_config(dev.then_some(&version), platform);
     if !prebuilt {
         compile_app(paths, target, &build_config)?;
     }
@@ -380,6 +430,10 @@ pub(crate) fn build(
             .args(*bundles)
             .args(["--config", &build_config])
             .current_dir(&paths.wizard);
+        remove_linux_signing_env(&mut bundle_command);
+        if platform == "linux" {
+            remove_updater_signing_env(&mut bundle_command);
+        }
         if bundles.contains(&"rpm")
             && let Some(rpm_config) = &rpm_config
         {
@@ -412,17 +466,27 @@ pub(crate) fn build(
                 .join("macos")
                 .join(format!("{product_name}.app.tar.gz")),
         ],
-        "linux" => vec![
-            bundle_dir
+        "linux" => {
+            let deb = bundle_dir
                 .join("deb")
-                .join(format!("{product_name}_{version}_{arch}.deb")),
-            bundle_dir.join("rpm").join(rpm_package_name(
+                .join(format!("{product_name}_{version}_{arch}.deb"));
+            let rpm = bundle_dir.join("rpm").join(rpm_package_name(
                 product_name,
                 &version,
                 rpm_release,
                 arch,
-            )?),
-        ],
+            )?);
+            linux_packages(
+                paths,
+                "sign",
+                &deb,
+                &rpm,
+                &bundle_dir.join(LINUX_PUBLIC_KEY),
+            )?;
+            sign_updater_artifact(paths, &deb)?;
+            sign_updater_artifact(paths, &rpm)?;
+            vec![deb, rpm]
+        }
         "windows" => vec![
             bundle_dir
                 .join("nsis")
@@ -468,6 +532,10 @@ pub(crate) fn build(
             )
         }
         "linux" => {
+            move_artifact(
+                &bundle_dir.join(LINUX_PUBLIC_KEY),
+                &output.join(LINUX_PUBLIC_KEY),
+            )?;
             let packages = [
                 ("deb", format!("{product_name}_{version}_{arch}.deb")),
                 (
@@ -541,18 +609,14 @@ pub(crate) fn notarize(
         .as_str()
         .context("GitHub release has no tag_name")?;
     let updater_name = format!("{release_name}-darwin-{arch}-update.app.tar.gz");
-    let updater_id = release["assets"]
+    let assets = release["assets"]
         .as_array()
-        .context("GitHub release assets must be an array")?
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some(updater_name.as_str()))
-        .and_then(|asset| asset["id"].as_u64())
-        .with_context(|| format!("release asset was not uploaded: {updater_name}"))?;
+        .context("GitHub release assets must be an array")?;
     let temporary = tempfile::tempdir().context("failed to create temporary directory")?;
     let updater = temporary.path().join(&updater_name);
     fs::write(
         &updater,
-        gh_api_bytes(&format!("repos/{repository}/releases/assets/{updater_id}"))?,
+        release_asset_bytes(assets, repository, &updater_name)?,
     )
     .with_context(|| format!("failed to write {}", updater.display()))?;
 
@@ -577,6 +641,35 @@ fn verify_macos_app_signature(app: &Path) -> Result<()> {
     require_success(status, "codesign verification")
 }
 
+fn linux_packages(paths: &Paths, action: &str, deb: &Path, rpm: &Path, key: &Path) -> Result<()> {
+    let mut command = Command::new("bash");
+    command
+        .arg(paths.wizard.join("linux/packages.sh"))
+        .arg(action)
+        .arg(deb)
+        .arg(rpm)
+        .arg(key)
+        .env("LINUX_SIGNING_KEY_FINGERPRINT", linux_fingerprint()?)
+        .env_remove("GH_TOKEN");
+    remove_updater_signing_env(&mut command);
+    if action != "sign" {
+        remove_linux_signing_env(&mut command);
+    }
+    require_success(command.status()?, "Linux package signing and verification")
+}
+
+fn sign_updater_artifact(paths: &Paths, artifact: &Path) -> Result<()> {
+    let mut command = Command::new("node");
+    remove_linux_signing_env(&mut command);
+    let status = command
+        .current_dir(&paths.wizard)
+        .arg(TAURI_CLI)
+        .args(["signer", "sign"])
+        .arg(artifact)
+        .status()?;
+    require_success(status, "tauri signer sign")
+}
+
 /// Authenticode signing changes the installers, so their updater signatures are
 /// created afterwards.
 pub(crate) fn sign_windows_updates(paths: &Paths, directory: &Path) -> Result<()> {
@@ -585,20 +678,12 @@ pub(crate) fn sign_windows_updates(paths: &Paths, directory: &Path) -> Result<()
         .as_str()
         .context("tauri.conf.json productName must be a string")?
         .replace(' ', "-");
-    let public_key = config["plugins"]["updater"]["pubkey"]
-        .as_str()
-        .context("tauri.conf.json updater pubkey must be a string")?;
+    let public_key = updater_key(&config, false)?;
     let directory = directory.canonicalize()?;
     // RELEASE_TARGETS: update when adding a Windows release target.
     for arch in ["x64", "arm64"] {
         let installer = directory.join(format!("{name}-windows-{arch}.exe"));
-        let status = Command::new("node")
-            .current_dir(&paths.wizard)
-            .arg(TAURI_CLI)
-            .args(["signer", "sign"])
-            .arg(&installer)
-            .status()?;
-        require_success(status, "tauri signer sign")?;
+        sign_updater_artifact(paths, &installer)?;
         verify_updater_signature(&installer, public_key)?;
     }
     Ok(())
@@ -615,9 +700,13 @@ fn verify_updater_signature(artifact: &Path, public_key: &str) -> Result<()> {
     let signature_path = signature_path(artifact);
     let signature = fs::read_to_string(&signature_path)
         .with_context(|| format!("failed to read {}", signature_path.display()))?;
+    verify_signature(artifact, public_key, &signature)
+}
+
+fn verify_signature(artifact: &Path, public_key: &str, signature: &str) -> Result<()> {
     let public_key = decode_minisign(public_key, "updater public key")?;
     let public_key = PublicKey::decode(&public_key).context("invalid updater public key")?;
-    let signature = decode_minisign(&signature, "updater signature")?;
+    let signature = decode_minisign(signature, "updater signature")?;
     let signature = Signature::decode(&signature).context("invalid updater signature")?;
     let artifact_bytes =
         fs::read(artifact).with_context(|| format!("failed to read {}", artifact.display()))?;
@@ -708,6 +797,33 @@ pub(crate) fn generate_latest_json(
         .as_str()
         .context("tauri.conf.json productName must be a string")?;
     let release_name = product_name.replace(' ', "-");
+    // Check the actual draft assets before advertising updates, including on a
+    // workflow re-run that reuses a draft from an earlier build.
+    let temporary = tempfile::tempdir().context("failed to create temporary directory")?;
+    let key = temporary.path().join(LINUX_PUBLIC_KEY);
+    fs::write(
+        &key,
+        release_asset_bytes(assets, repository, LINUX_PUBLIC_KEY)?,
+    )?;
+    let updater_public_key = updater_key(&config, dev)?;
+    let linux_update = |format: &str| -> Result<(PathBuf, Value)> {
+        let name = format!("{release_name}-linux-amd64.{format}");
+        let entry = updater_entry(assets, repository, tag, &format!("{name}.sig"))?;
+        let package = temporary.path().join(&name);
+        fs::write(&package, release_asset_bytes(assets, repository, &name)?)?;
+        verify_signature(
+            &package,
+            updater_public_key,
+            entry["signature"]
+                .as_str()
+                .context("missing updater signature")?,
+        )?;
+        Ok((package, entry))
+    };
+    let (deb, deb_entry) = linux_update("deb")?;
+    let (rpm, rpm_entry) = linux_update("rpm")?;
+    linux_packages(paths, "verify", &deb, &rpm, &key)?;
+
     // RELEASE_TARGETS: update when adding a release target.
     let platforms = json!({
         "darwin-aarch64": updater_entry(
@@ -722,18 +838,8 @@ pub(crate) fn generate_latest_json(
             tag,
             &format!("{release_name}-darwin-x64-update.app.tar.gz.sig"),
         )?,
-        "linux-x86_64-deb": updater_entry(
-            assets,
-            repository,
-            tag,
-            &format!("{release_name}-linux-amd64.deb.sig"),
-        )?,
-        "linux-x86_64-rpm": updater_entry(
-            assets,
-            repository,
-            tag,
-            &format!("{release_name}-linux-amd64.rpm.sig"),
-        )?,
+        "linux-x86_64-deb": deb_entry,
+        "linux-x86_64-rpm": rpm_entry,
         "windows-x86_64": updater_entry(
             assets,
             repository,
@@ -754,11 +860,19 @@ pub(crate) fn generate_latest_json(
         "pub_date": pub_date,
         "platforms": platforms,
     });
-    let temporary = tempfile::tempdir().context("failed to create temporary directory")?;
     let output = temporary.path().join("latest.json");
     fs::write(&output, serde_json::to_vec_pretty(&latest)?)
         .with_context(|| format!("failed to write {}", output.display()))?;
     gh_release_upload(repository, tag, &output)
+}
+
+fn release_asset_bytes(assets: &[Value], repository: &str, name: &str) -> Result<Vec<u8>> {
+    let id = assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(name))
+        .and_then(|asset| asset["id"].as_u64())
+        .with_context(|| format!("release asset was not uploaded: {name}"))?;
+    gh_api_bytes(&format!("repos/{repository}/releases/assets/{id}"))
 }
 
 fn updater_entry(
@@ -767,10 +881,6 @@ fn updater_entry(
     tag: &str,
     signature_name: &str,
 ) -> Result<Value> {
-    let signature_asset = assets
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some(signature_name))
-        .with_context(|| format!("signature asset was not uploaded: {signature_name}"))?;
     let updater_name = signature_name
         .strip_suffix(".sig")
         .context("updater signature filename must end in .sig")?;
@@ -779,12 +889,7 @@ fn updater_entry(
         .find(|asset| asset["name"].as_str() == Some(updater_name))
         .with_context(|| format!("updater asset was not uploaded: {updater_name}"))?;
     let url = release_asset_url(repository, tag, updater_name);
-    let signature_id = signature_asset["id"]
-        .as_u64()
-        .with_context(|| format!("signature asset {signature_name} has no numeric ID"))?;
-    let signature = gh_api_bytes(&format!(
-        "repos/{repository}/releases/assets/{signature_id}"
-    ))?;
+    let signature = release_asset_bytes(assets, repository, signature_name)?;
     let signature = String::from_utf8(signature)
         .with_context(|| format!("signature asset {signature_name} is not UTF-8"))?;
 
