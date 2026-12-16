@@ -232,6 +232,12 @@ impl Fixture {
                                         code = 422;
                                         json!({"error":KEY})
                                     }
+                                    Some("invalid edit") => {
+                                        code = 400;
+                                        json!({"error":{"param":"input_references[0].video_url.url",
+                                            "message":format!("Invalid duration for video_url. Bearer {KEY} data:video/mp4;base64,AAAA"),
+                                            "metadata":{"raw":KEY}}})
+                                    }
                                     _ => json!({"id":"job-1","status":"pending"}),
                                 }
                             } else if path == "/fal/api/example/flux/image-to-video"
@@ -1039,8 +1045,9 @@ async fn speech_catalog_joins_prices_and_details_validate_the_model() -> Result<
             "image_create"
         ]
     );
-    // Both image tools carry their annotations.
     let tools = tools["result"]["tools"].as_array().context("tools")?;
+    assert!(tools[1]["inputSchema"]["properties"]["video_path"].is_object());
+    // Both image tools carry their annotations.
     assert_eq!(tools[7]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[8]["annotations"]["readOnlyHint"], false);
     assert_eq!(tools[8]["annotations"]["idempotentHint"], false);
@@ -1332,6 +1339,147 @@ async fn transcription_sends_inline_audio_and_returns_json() -> Result<()> {
         assert_eq!(response["isError"], true, "{invalid}");
     }
     assert_eq!(posts(&fixture, audio::TRANSCRIPTIONS).len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let downloads = fixture.dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let path = downloads.join("clip.mp4");
+    std::fs::write(&path, MP4)?;
+    let edit = json!({"model":OR_MODEL,"prompt":"restyle","video_path":"clip.mp4",
+        "fields_json":r#"{"task":"edit","duration":5}"#});
+    let reference = json!({"model":OR_MODEL,"video_path":path});
+    for args in [edit, reference] {
+        let result = fixture.call(&server, "video_create", args).await?;
+        assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
+        assert!(!result.to_string().contains("base64"));
+    }
+    let url = format!("data:video/mp4;base64,{}", STANDARD.encode(MP4));
+    let refs = json!([{"type":"video_url","video_url":{"url":url}}]);
+    assert_eq!(
+        posts(&fixture, OPENROUTER),
+        [
+            json!({"model":OR_MODEL,"prompt":"restyle","task":"edit","duration":5,"input_references":refs}),
+            json!({"model":OR_MODEL,"input_references":refs}),
+        ]
+    );
+    // An Apple M4V lists an audio brand among its compatible brands and is still a video.
+    let m4v = b"\0\0\0\x20ftypM4V \0\0\0\0M4V M4A mp42isom";
+    std::fs::write(downloads.join("apple.m4v"), m4v)?;
+    let result = fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":OR_MODEL,"video_path":"apple.m4v"}),
+        )
+        .await?;
+    assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
+    let url = format!("data:video/mp4;base64,{}", STANDARD.encode(m4v));
+    assert_eq!(
+        posts(&fixture, OPENROUTER)[2]["input_references"][0]["video_url"]["url"],
+        url
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_create_rejects_invalid_files_and_conflicts_before_billing() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let downloads = fixture.dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let outside = fixture.dir.path().join("outside.mp4");
+    std::fs::write(&outside, MP4)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, downloads.join("link.mp4"))?;
+    std::fs::write(downloads.join("clip.mp4"), MP4)?;
+    std::fs::write(downloads.join("frame.png"), PNG)?;
+    std::fs::write(downloads.join("fake.mp4"), PNG)?;
+    std::fs::write(downloads.join("short.mp4"), &MP4[..12])?;
+    std::fs::write(
+        downloads.join("audio.mp4"),
+        b"\0\0\0\x14ftypM4A \0\0\0\0isom",
+    )?;
+    let mut large = std::fs::File::create(downloads.join("large.mp4"))?;
+    std::io::Write::write_all(&mut large, MP4)?;
+    large.set_len(MAX_INPUT_BYTES as u64 + 1)?;
+    drop(large);
+
+    for args in [
+        json!({"model":OR_MODEL,"video_path":outside}),
+        json!({"model":OR_MODEL,"video_path":"../outside.mp4"}),
+        #[cfg(unix)]
+        json!({"model":OR_MODEL,"video_path":"link.mp4"}),
+        json!({"model":OR_MODEL,"video_path":"fake.mp4"}),
+        json!({"model":OR_MODEL,"video_path":"short.mp4"}),
+        json!({"model":OR_MODEL,"video_path":"audio.mp4"}),
+        json!({"model":OR_MODEL,"video_path":"large.mp4"}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","image_path":"frame.png"}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","fields":{"input_references":[]}}),
+        json!({"model":OR_MODEL,"fields_json":r#"{"video_path":"clip.mp4"}"#}),
+        json!({"model":FAL_MODEL,"video_path":"clip.mp4"}),
+    ] {
+        let response = fixture.call(&server, "video_create", args.clone()).await?;
+        assert_eq!(response["isError"], true, "{args}");
+    }
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|r| r.method != "POST")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_rejections_report_only_known_fields_without_retrying() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let result = fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":OR_MODEL,"prompt":"invalid edit"}),
+        )
+        .await?;
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "CoreInfra Hub rejected the video request (error mentions input_references, video_url, duration): CoreInfra Hub returned HTTP 400"
+    );
+    assert_eq!(posts(&fixture, OPENROUTER).len(), 1);
+
+    let fields = |body: Value| video_error_fields(body.to_string().as_bytes());
+    // Ordinary English words are reported only from `error.param`.
+    for message in [
+        "Request body size exceeds the limit",
+        "This model does not support video input",
+        "Unknown task in prompt",
+    ] {
+        assert_eq!(fields(json!({"error":{"message":message}})), None);
+        assert_eq!(fields(json!({"error":message})), None);
+        assert_eq!(fields(json!({"error":{"metadata":{"raw":message}}})), None);
+    }
+    assert_eq!(
+        fields(json!({"error":{"param":"size","message":"bad model"}})).as_deref(),
+        Some("size")
+    );
+    // Other shapes of the error are scanned as free text.
+    assert_eq!(
+        fields(json!({"error":"invalid duration"})).as_deref(),
+        Some("duration")
+    );
+    assert_eq!(
+        fields(json!({"error":{"metadata":{"raw":"unsupported video_url"}}})).as_deref(),
+        Some("video_url")
+    );
+    assert_eq!(fields(json!({"error":KEY})), None);
     Ok(())
 }
 

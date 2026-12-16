@@ -20,7 +20,12 @@ Each paid request uses the calling agent’s active CoreInfra key, cached in mem
 
 ### Video
 
-`video_models` returns the public catalog, prices in RUB per second and `output_dir`. `video_create` submits one paid job. For image-to-video, put a PNG, JPEG, WebP or GIF (up to 24 MiB) in **Downloads/CoreInfra Media** and pass its path in `image_path`, or pass inline data URIs via `fields`. Save the full returned `job` object and pass it to `video_result` to poll, including after restarting Wizard. The original Hub and key must still be available. A completed download returns a local MP4 in **Downloads/CoreInfra Media**. Use `download: false` to poll without creating a file. fal also returns its signed result URL in this mode. A job records the key fingerprint, provider, model and upstream ID; polling with a different key is rejected.
+`video_models` returns the public catalog, prices in RUB per second and `output_dir`. `video_create` submits one paid job. For local inputs, put the file in `output_dir` (**Downloads/CoreInfra Media**) and use an absolute path or a path relative to that folder. Each file can be up to 24 MiB.
+
+- For image-to-video, pass a PNG, JPEG, WebP or GIF in `image_path`, or pass inline data URIs via `fields`.
+- For an OpenRouter model that supports video references, pass an MP4 in `video_path`. Wizard encodes the file as a `data:video/mp4;base64,…` URI in `input_references[0].video_url.url`. Omit `image_path` and `fields.input_references`. Pass any model-specific edit options in `fields`.
+
+Save the full returned `job` object and pass it to `video_result` to poll, including after restarting Wizard. The original Hub and key must still be available. A completed download returns a local MP4 in **Downloads/CoreInfra Media**. Use `download: false` to poll without creating a file. fal also returns its signed result URL in this mode. A job records the key fingerprint, provider, model and upstream ID; polling with a different key is rejected. When OpenRouter rejects a request with HTTP 400 or 422, the error names the known parameters that the response mentions, never the response text.
 
 ### Speech
 
