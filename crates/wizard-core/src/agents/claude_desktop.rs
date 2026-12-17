@@ -875,6 +875,14 @@ mod tests {
         assert!(media_needs_apply(false)?);
 
         let current = json::read(&fixture.files[0])?;
+        let mut previous = current.clone();
+        previous["allowedPluginMarketplaces"][0]["ref"] =
+            json!("ccf0217ceb267f35582bf828c08658eaab36a4d3");
+        std::fs::write(&fixture.files[0], previous.to_string())?;
+        assert!(media_needs_apply(true)?);
+        fixture.apply(prepare(true)?, true)?;
+        assert_eq!(json::read(&fixture.files[0])?, current);
+
         let mut stale = current.clone();
         stale["managedMcpServers"][1]["args"][2] = json!(
             registration

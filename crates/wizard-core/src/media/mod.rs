@@ -508,14 +508,19 @@ impl MediaHub {
         // Provider fields can carry large inline data even without a named attachment.
         let dir = self.output_dir().map(Path::to_owned);
         let provider = model.provider;
-        let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let prepare = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             if let Some(input) = input {
                 input.attach(provider, dir.as_deref(), &mut body)?;
             }
             Ok(serde_json::to_vec(&body)?)
-        })
-        .await
-        .context("Video request task failed")??;
+        });
+        // A system file permission prompt can outlast the MCP connection. Only this
+        // caller can submit a job, even if the blocking read finishes after the timeout.
+        let payload = tokio::time::timeout(Duration::from_secs(60), prepare)
+            .await
+            .context("No job was submitted. Video preparation timed out. For local files, check Wizard’s access to Downloads.")?
+            .context("No job was submitted. Video request task failed")?
+            .context("No job was submitted. Could not prepare the video request")?;
         ensure!(!cancelled(), "{REQUEST_CANCELLED}");
         let req = self
             .client
@@ -591,7 +596,8 @@ impl MediaHub {
         }
         if job.provider == Provider::OpenRouter {
             result["has_reference_link"] = self
-                .signed_url(&job.id, &status, input.index)
+                .reference_link(job, &status, input.index, key)
+                .await
                 .is_ok()
                 .into();
         }
