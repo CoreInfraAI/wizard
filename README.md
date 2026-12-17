@@ -33,12 +33,12 @@ Check the target model’s `video_reference` in `video_models`. Wizard reads thi
 
 | `video_reference` | Inputs for `video_create` |
 | --- | --- |
-| `https_only` | `video_job` or a direct public HTTPS `video_url`. Seedance and Wan use the clip to guide a new generation. Omit `fields.task`. |
+| `https_only` | `video_job` or a direct public HTTPS `video_url`. Omit `fields.task` for Seedance, Wan and Hailuo 3. |
 | `https_or_mp4` | Either of the above or a local MP4 in `video_path`. Gemini Omni edits a single video by default. Pass `fields.duration` in seconds to edit or extend, or set `fields.task` to `generate` for guidance. Video input may be restricted by region. |
 | `unsupported` | Choose a model that accepts video input. |
 | `unknown` | Check the model’s documentation for video input support before submitting. |
 
-To reuse an OpenRouter output, call `video_result` with the original `job` and `download: false`. When `has_reference_link` is true, the status includes an unexpired link. Access is checked during `video_create` before submission. Copy the complete `job` into `video_job` on the next request. You can change models. Use the same Hub key and set `video_index` to the desired zero-based output (default 0).
+To reuse an OpenRouter output, call `video_result` with the original `job` and `download: false`. When `has_reference_link` is true, the status includes an unexpired link. OpenRouter can omit a temporary link even when a download is available. If the link is missing for an unexpired output, Wizard rechecks the job status once, with a five-second timeout. This check never repeats a paid submission. Access is checked during `video_create` before submission. Copy the complete `job` into `video_job` on the next request. You can change models. Use the same Hub key and set `video_index` to the desired zero-based output (default 0).
 
 ```json
 {
@@ -46,15 +46,17 @@ To reuse an OpenRouter output, call `video_result` with the original `job` and `
   "prompt": "Keep the camera movement and change the lighting to dusk",
   "video_job": {
     "provider": "openrouter",
-    "model": "x-ai/grok-imagine-video-1.5-lite",
+    "model": "bytedance/seedance-2.0",
     "id": "<original job id>",
     "key_id": "<original key fingerprint>"
   },
-  "fields": { "duration": 4 }
+  "fields": { "duration": -1, "resolution": "480p" }
 }
 ```
 
 The job’s signed link expires. Wizard checks the job again and requests the storage redirect from OpenRouter without the Hub key. Only the provider receives the direct link through Hub. Wizard keeps signed links out of the OpenRouter tool result. If the link is missing, expired or inaccessible, supply a fresh public HTTPS `video_url`. Wizard does not publish local files to obtain URLs. [OpenRouter accepts inline MP4s only on Gemini Omni](https://openrouter.ai/docs/api_reference/videos#reference-urls).
+
+Seedance 2.5 recognizes editing instructions in the prompt. For an edit, use a 4–30 second reference and set `fields.duration` to `-1` so the model can follow the clip. Omit `fields.aspect_ratio`, `fields.size` and `fields.task`. A fixed duration is still valid for generating a new video guided by a reference.
 
 Seedance 2.0 and 2.5 need at least 407,696 pixels per input frame. An 848×480 clip falls below the limit, while 854×480 meets it. For `video_job`, Wizard checks the frame dimensions if the first 256 KiB of the authenticated Hub download contain an AVC or HEVC sample description. The provider checks other inputs, including `video_url`, which Wizard never downloads. See the [Seedance video input requirements](https://docs.byteplus.com/en/docs/modelark/create-video-generation-task-api).
 
@@ -125,6 +127,10 @@ Wizard checks the Hub model catalog automatically on startup and every five minu
 In Hub mode, Wizard configures a gateway credential helper for Claude Desktop. The helper and the media daemon read the selected key from the same per-profile Wizard file (mode `0600` on Unix). The Claude profile holds the helper path, profile ID and key fingerprint. If an older profile has a sealed static key, select the intended Hub key on Wizard’s Claude Desktop page and click **Применить** once after updating Wizard. Subsequent daemon restarts reload that key automatically. [Claude Desktop credential helpers](https://claude.com/docs/third-party/claude-desktop/credential-helper)
 
 In Hub mode, Claude Desktop uses the `coreinfra_media` connector configured by Wizard together with the plugin `coreinfra-media` from the marketplace `coreinfra-wizard` (this repository’s `.claude-plugin/marketplace.json`). The plugin bundles the same four skills. In its other modes the media switch registers the connector with its tools only, without the plugin.
+
+Claude Desktop needs Git on its PATH to install the marketplace plugin. On macOS the Command Line Tools provide Git. After updating Wizard, click **Применить** on the Claude Desktop page and fully quit and reopen Claude Desktop to refresh the pinned plugin. The MCP tools can work without Git even when the four slash commands are missing.
+
+When macOS asks for access to Downloads, Wizard needs that permission to read local media and save results. Video input preparation times out after 60 seconds. If Wizard reports that no job was submitted, resolve the permission prompt before trying again. An interrupted submission with an unknown outcome may still be billed.
 
 The Claude Code E2E in the Linux, macOS and Windows CI matrix configures a fresh profile, launches native Claude Code and verifies that all four skills and media tools are installed. It loads each skill in turn and calls `video_models`, `speech_models`, `transcription_models` and `image_models`, then verifies that the following inference requests and the final answer receive live catalog data from all four. Chat inference is a local Messages fixture. To run it locally, set `WIZARD_VIDEO_TEST_CLAUDE` to a Claude Code executable and run `cargo test -p wizard-core claude_code_skill_lists_public_media_models -- --ignored --nocapture` with Python 3 available.
 

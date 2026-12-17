@@ -21,9 +21,11 @@ const GEMINI_OMNI: &[&str] = &[
     "google/gemini-omni-1.2-flash",
     "google/gemini-omni-1.1-flash",
 ];
-const GUIDANCE_ONLY: &[&str] = &[
+const SEEDANCE_25: &str = "bytedance/seedance-2.5";
+const SEEDANCE_EDIT: &str = "Seedance 2.5 infers editing from the prompt. For edits, use a 4–30 second reference, set fields.duration to -1 and omit fields.aspect_ratio, fields.size and fields.task.";
+const NO_EDIT_OR_EXTEND_TASK: &[&str] = &[
     "bytedance/seedance-2.0",
-    "bytedance/seedance-2.5",
+    SEEDANCE_25,
     "alibaba/wan-3.0",
     "alibaba/wan-3.0-prime",
     "minimax/hailuo-3",
@@ -34,7 +36,7 @@ impl VideoReference {
     pub(super) fn legacy(id: &str) -> Self {
         match id {
             id if GEMINI_OMNI.contains(&id) => Self::HttpsOrMp4,
-            id if GUIDANCE_ONLY.contains(&id) => Self::HttpsOnly,
+            id if NO_EDIT_OR_EXTEND_TASK.contains(&id) => Self::HttpsOnly,
             "black-forest-labs/flux-3-max"
             | "google/veo-3.1"
             | "runway/gen-4.5"
@@ -97,7 +99,12 @@ impl Model {
         );
         let task = body.get("task").and_then(Value::as_str);
         ensure!(
-            !GUIDANCE_ONLY.contains(&self.id.as_str()) || !matches!(task, Some("edit" | "extend")),
+            self.id != SEEDANCE_25 || task != Some("edit"),
+            "No job was submitted. {SEEDANCE_EDIT}"
+        );
+        ensure!(
+            !NO_EDIT_OR_EXTEND_TASK.contains(&self.id.as_str())
+                || !matches!(task, Some("edit" | "extend")),
             "This model takes a video as guidance for generation. Omit fields.task for reference-guided generation. It does not support task edit or extend."
         );
         ensure!(
@@ -163,11 +170,8 @@ impl MediaHub {
             "video_job must be an OpenRouter job"
         );
         let (path, status) = self.poll(job, index, key).await?;
-        let link = self.signed_url(&job.id, &status, index)?;
-        if matches!(
-            target_model,
-            "bytedance/seedance-2.0" | "bytedance/seedance-2.5"
-        ) {
+        let link = self.reference_link(job, &status, index, key).await?;
+        if matches!(target_model, "bytedance/seedance-2.0" | SEEDANCE_25) {
             let request = self.openrouter_content(&path, index, key)?;
             check_seedance_input(request, target_model).await?;
         }
@@ -195,26 +199,31 @@ impl MediaHub {
         Ok(target.to_owned())
     }
 
-    pub(super) fn signed_url(&self, job_id: &str, status: &Value, index: u32) -> Result<Url> {
-        const UNAVAILABLE: &str = "No usable temporary link for this video output. Check video_index or pass a public HTTPS video_url.";
-        ensure!(
-            status["id"] == job_id,
-            "The Hub response has a missing or mismatched video job ID"
-        );
-        ensure!(
-            status["status"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("completed")),
-            "video_job must be completed. Check its status with video_result."
-        );
-        if let Some(expiry) = status.get("expires_at").filter(|v| !v.is_null()) {
-            ensure!(
-                expiry
-                    .as_i64()
-                    .is_some_and(|end| end > chrono::Utc::now().timestamp()),
-                "The video_job link expired. Pass a public HTTPS video_url."
-            );
+    pub(super) async fn reference_link(
+        &self,
+        job: &Job,
+        status: &Value,
+        index: u32,
+        key: &MediaKey,
+    ) -> Result<Url> {
+        // OpenRouter sometimes omits signed URLs on a poll of an unexpired, downloadable job.
+        if status["urls"][index as usize].is_null()
+            && status["unsigned_urls"][index as usize].is_string()
+            && status["expires_at"].is_i64()
+        {
+            check_reference_job(&job.id, status)?;
+            let (_, refreshed) =
+                tokio::time::timeout(Duration::from_secs(5), self.poll(job, index, key))
+                    .await
+                    .context("Timed out checking the temporary video link")??;
+            return self.signed_url(&job.id, &refreshed, index);
         }
+        self.signed_url(&job.id, status, index)
+    }
+
+    fn signed_url(&self, job_id: &str, status: &Value, index: u32) -> Result<Url> {
+        const UNAVAILABLE: &str = "No usable temporary link for this video output. Check video_index or pass a public HTTPS video_url.";
+        check_reference_job(job_id, status)?;
         let url = status["urls"][index as usize]
             .as_str()
             .context(UNAVAILABLE)?;
@@ -234,6 +243,28 @@ impl MediaHub {
         );
         Ok(parsed)
     }
+}
+
+fn check_reference_job(job_id: &str, status: &Value) -> Result<()> {
+    ensure!(
+        status["id"] == job_id,
+        "The Hub response has a missing or mismatched video job ID"
+    );
+    ensure!(
+        status["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("completed")),
+        "video_job must be completed. Check its status with video_result."
+    );
+    if let Some(expiry) = status.get("expires_at").filter(|v| !v.is_null()) {
+        ensure!(
+            expiry
+                .as_i64()
+                .is_some_and(|end| end > chrono::Utc::now().timestamp()),
+            "The video_job link expired. Pass a public HTTPS video_url."
+        );
+    }
+    Ok(())
 }
 
 // Read only the metadata prefix from the authenticated Hub download. A caller-supplied
@@ -260,7 +291,7 @@ async fn check_seedance_input(request: reqwest::RequestBuilder, model: &str) -> 
 
 // https://docs.byteplus.com/en/docs/modelark/create-video-generation-task-api
 fn check_seedance_dimensions(model: &str, width: u32, height: u32) -> Result<()> {
-    let max = if model == "bytedance/seedance-2.5" {
+    let max = if model == SEEDANCE_25 {
         8_847_360
     } else {
         8_295_044
@@ -321,6 +352,9 @@ pub(super) fn failure_reason(error: &Value) -> &'static str {
             ) =>
         {
             "The provider does not allow video or audio inputs in this region. Choose another model that accepts video references."
+        }
+        Some(message) if message.contains("Seedance identified your task as video editing") => {
+            SEEDANCE_EDIT
         }
         Some(message) if message.starts_with("content_blocked:") => {
             "The provider blocked this request."
