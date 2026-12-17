@@ -24,6 +24,7 @@ export function UpdateDialog({ observation, onClose }: { observation: UpdateObse
   const downloading = state?.status === "downloading";
   const installing = state?.status === "installing";
   const complete = state?.status === "up_to_date";
+  const deferred = state?.status === "deferred";
   const progress = updateProgress(state);
   async function retry() {
     if (inFlight.current) return;
@@ -42,6 +43,7 @@ export function UpdateDialog({ observation, onClose }: { observation: UpdateObse
         status={downloading ? `Скачивается${progress === undefined ? "…" : ` · ${progress}%`}`
           : installing ? "Устанавливается…"
           : complete ? ""
+          : deferred ? "Обновление отложено"
           : state?.status === "failed" ? "Не удалось обновить Wizard"
           : "Проверяем версию…"}
         detail={downloading ? `${megabytes(state.received)} / ${state.total ? megabytes(state.total) : "…"} МБ` : undefined}
@@ -51,9 +53,10 @@ export function UpdateDialog({ observation, onClose }: { observation: UpdateObse
     {(downloading || installing) && <Text className="mt-4">Wizard установит обновление и перезапустится автоматически.</Text>}
     {(error || observation.error || state?.status === "failed") && <div className="mt-4" role="alert"><ErrorText>{error ?? observation.error ?? (state?.status === "failed" ? state.message : undefined)}</ErrorText></div>}
     {state?.status === "failed" && <Text className="mt-4">Wizard повторит попытку автоматически. Можно повторить сейчас.</Text>}
+    {deferred && <Text className="mt-4">Для установки версии {state.version} нужно подтверждение администратора. Если запрос не появился, запустите Wizard из меню приложений.</Text>}
     <ActionBar className="mt-6">
       {complete ? <Button onClick={onClose}>Готово</Button>
-        : state?.status === "failed" ? <Button disabled={pending || !!observation.error} onClick={() => void retry()}>Повторить</Button>
+        : state?.status === "failed" || deferred ? <Button disabled={pending || !!observation.error} onClick={() => void retry()}>{deferred ? "Установить" : "Повторить"}</Button>
         : <Button outline onClick={onClose}>Свернуть</Button>}
     </ActionBar>
   </Dialog>;

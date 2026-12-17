@@ -2,9 +2,9 @@
 
 An application for configuring agents to use CoreInfra.
 
-Linux x86_64 releases include signed DEB and RPM packages. [Verify the Linux
-packages and import the RPM public key](crates/wizard-gui/linux/README.md)
-before the first installation or automatic RPM update.
+Linux x86_64 releases include signed DEB and RPM packages. See the [installation
+and signature checks for Ubuntu, Fedora and CentOS Stream](crates/wizard-gui/linux/README.md).
+Wizard verifies RPM updates with its own public key, without changing system-wide trust.
 
 ## Media in ChatGPT Work, Codex and Claude Code
 

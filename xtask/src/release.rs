@@ -100,8 +100,9 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
         writeln!(
             body,
             "\nLinux packages use this [OpenPGP public key]({key_url}) with fingerprint `{fingerprint}`. \
-             Before installing or updating an RPM, verify the fingerprint and run \
-             `sudo rpmkeys --import {LINUX_PUBLIC_KEY}` once. \
+             Install on Fedora with `sudo dnf install ./{release_name}-linux-amd64.rpm` or \
+             on Ubuntu with `sudo dpkg -i ./{release_name}-linux-amd64.deb`. \
+             Wizard verifies RPM updates without a system-wide key import. \
              [Verification instructions](https://github.com/{repository}/blob/{tag}/crates/wizard-gui/linux/README.md)"
         )?;
         create_github_release(
@@ -413,15 +414,6 @@ pub(crate) fn build(
         compile_app(paths, target, &build_config)?;
     }
 
-    // RPM orders 0.dev.N before stable release 1; updater versions remain semver.
-    let rpm_config = dev.then(|| {
-        let (version, release) = rpm_package_version(&version, "1");
-        json!({
-            "version": version,
-            "bundle": { "linux": { "rpm": { "release": release } } },
-        })
-        .to_string()
-    });
     for bundles in bundle_groups {
         let mut bundle_command = clean_build_command("node");
         bundle_command
@@ -434,10 +426,21 @@ pub(crate) fn build(
         if platform == "linux" {
             remove_updater_signing_env(&mut bundle_command);
         }
-        if bundles.contains(&"rpm")
-            && let Some(rpm_config) = &rpm_config
-        {
-            bundle_command.args(["--config", rpm_config]);
+        if bundles.contains(&"rpm") {
+            let key = bundle_dir.join(LINUX_PUBLIC_KEY);
+            linux_packages(paths, "export-key", &[&key])?;
+            let mut rpm_config = json!({
+                "bundle": { "linux": { "rpm": { "files": {
+                    "/usr/share/coreinfra-wizard/keys/release.key": key
+                } } } }
+            });
+            // RPM orders 0.dev.N before stable release 1; updater versions remain semver.
+            if dev {
+                let (version, release) = rpm_package_version(&version, "1");
+                rpm_config["version"] = json!(version);
+                rpm_config["bundle"]["linux"]["rpm"]["release"] = json!(release);
+            }
+            bundle_command.args(["--config", &rpm_config.to_string()]);
         }
         // Without --notarize-dir, the bundle keeps the ad-hoc signature from tauri.conf.json.
         apple::remove_env(&mut bundle_command);
@@ -479,9 +482,7 @@ pub(crate) fn build(
             linux_packages(
                 paths,
                 "sign",
-                &deb,
-                &rpm,
-                &bundle_dir.join(LINUX_PUBLIC_KEY),
+                &[&deb, &rpm, &bundle_dir.join(LINUX_PUBLIC_KEY)],
             )?;
             sign_updater_artifact(paths, &deb)?;
             sign_updater_artifact(paths, &rpm)?;
@@ -641,19 +642,19 @@ fn verify_macos_app_signature(app: &Path) -> Result<()> {
     require_success(status, "codesign verification")
 }
 
-fn linux_packages(paths: &Paths, action: &str, deb: &Path, rpm: &Path, key: &Path) -> Result<()> {
+fn linux_packages(paths: &Paths, action: &str, files: &[&Path]) -> Result<()> {
     let mut command = Command::new("bash");
     command
         .arg(paths.wizard.join("linux/packages.sh"))
         .arg(action)
-        .arg(deb)
-        .arg(rpm)
-        .arg(key)
+        .args(files)
         .env("LINUX_SIGNING_KEY_FINGERPRINT", linux_fingerprint()?)
         .env_remove("GH_TOKEN");
     remove_updater_signing_env(&mut command);
-    if action != "sign" {
+    if !matches!(action, "sign" | "export-key") {
         remove_linux_signing_env(&mut command);
+    } else if action == "export-key" {
+        command.env_remove("LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE");
     }
     require_success(command.status()?, "Linux package signing and verification")
 }
@@ -822,7 +823,7 @@ pub(crate) fn generate_latest_json(
     };
     let (deb, deb_entry) = linux_update("deb")?;
     let (rpm, rpm_entry) = linux_update("rpm")?;
-    linux_packages(paths, "verify", &deb, &rpm, &key)?;
+    linux_packages(paths, "verify", &[&deb, &rpm, &key])?;
 
     // RELEASE_TARGETS: update when adding a release target.
     let platforms = json!({

@@ -1,33 +1,87 @@
 # Linux packages
 
-Download the x86_64 DEB or RPM and `CoreInfra-Wizard-linux.asc` from the same
-[Wizard release](https://github.com/CoreInfraAI/wizard/releases). Stable and
-development releases use separate keys. Check that the file contains just one
-primary key and compare its full fingerprint with a trusted copy before importing
-it. Each release lists its expected fingerprint.
+Download the x86_64 package for your distribution from the
+[Wizard releases](https://github.com/CoreInfraAI/wizard/releases).
+Open a terminal in the download folder. On default installations you do not
+need to import a Wizard key. Local package managers can skip signature checks,
+so [verify the first download](#verify-the-first-download) before installing.
+
+## Install
+
+**Fedora** and **CentOS Stream 10** use DNF. CentOS Stream 10 needs EPEL
+for WebKitGTK 4.1. If EPEL is missing, run `sudo dnf install epel-release`
+first. CentOS Stream 9 lacks this dependency.
+
+```sh
+sudo dnf install ./CoreInfra-Wizard-linux-amd64.rpm
+```
+
+You can also double-click the RPM if GNOME Software handles local packages.
+It may ask for administrator approval before showing the details and label
+local packages **Potentially Unsafe**. If Software opens **Explore**, go back
+to Files and double-click the RPM again. If it still does not open or you see
+**Not authorized**, use the DNF command above. After installation, launch
+**CoreInfra Wizard** from the applications menu.
+
+Fedora may report `skipped OpenPGP checks` for a local file, even when it is
+signed. That means DNF did not authenticate this download. If your organization
+requires trusted keys for local RPMs, follow its software installation policy.
+
+**Ubuntu** can install the DEB directly when its dependencies are present.
+
+```sh
+sudo dpkg -i ./CoreInfra-Wizard-linux-amd64.deb
+```
+
+To have APT fetch missing dependencies, use
+`sudo apt install ./CoreInfra-Wizard-linux-amd64.deb` instead. If you open
+the DEB in Ubuntu App Center, it may label a local file **Unknown publisher**
+even when the package is signed.
+
+## RPM updates
+
+Wizard checks its updater signature and verifies the new RPM against the public
+key installed at `/usr/share/coreinfra-wizard/keys/release.key`. A system dialog
+asks an administrator to approve the update. The installer checks the package
+name and verifies the RPM again using only Wizard's key. Wizard restarts
+automatically. The system RPM keyring stays unchanged.
+
+Cancelling leaves the current version and proxy running. To retry, open the
+deferred update in the sidebar and choose **Установить**, or restart Wizard.
+If the authorization dialog never appears, launch Wizard from the desktop's
+application menu. A remote shell may lack a graphical authentication agent.
+If you change channels, the signing key changes, or your old RPM has no bundled
+key, verify and install the new package manually once.
+
+## Verify the first download
+
+Download `CoreInfra-Wizard-linux.asc` from the same release. Stable and
+development releases use separate keys. Check for exactly one primary key
+and compare its full fingerprint with a trusted copy for your channel.
+Each release lists its expected fingerprint. Stop if they differ.
 
 ```sh
 gpg --show-keys --with-fingerprint CoreInfra-Wizard-linux.asc
 ```
 
-## RPM
+### RPM
 
-Import the verified key once on each machine, including machines with an earlier
-Wizard installation. RPM trusts this key system-wide. Automatic updates use
-`rpm -U` and need the same trust as a manual installation.
+Use a temporary keyring so only the checked public key can authorize this
+package. Check that both the signature and digests report `OK`.
 
 ```sh
-sudo rpmkeys --import CoreInfra-Wizard-linux.asc
-rpmkeys --checksig --verbose CoreInfra-Wizard-linux-amd64.rpm
+(
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+gpg --homedir "$work" --batch --import CoreInfra-Wizard-linux.asc
+gpg --homedir "$work" --batch --armor --export > "$work/release.key"
+rpmkeys --define '_keyring fs' --define "_keyringpath $work" \
+    --define '_pkgverify_level all' --checksig --verbose ./CoreInfra-Wizard-linux-amd64.rpm
+)
 ```
 
-Check that the signature and digests report `OK` and that the key ID in the
-signature lines matches the end of the verified fingerprint, since RPM accepts
-any key it already trusts. Then install the RPM with your distribution's
-package manager. Repeat the import if you switch to a channel with a different
-key or the signing key changes.
-
-## DEB
+### DEB
 
 The DEB contains a `debsigs` OpenPGP origin signature. Many installations of
 `dpkg` skip per-package signature verification by default. Use GnuPG and `ar`
@@ -47,8 +101,6 @@ ar p "$deb" debian-binary control.tar.gz data.tar.gz |
     gpgv --keyring "$work/key.gpg" "$work/origin.sig" -
 )
 ```
-
-After a good signature, install the DEB with your package manager.
 
 ## Proxy lifecycle
 
@@ -70,10 +122,12 @@ releases and use the `DEV_` prefix for the corresponding development settings.
 | `LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE` | Secret | Key passphrase |
 | `LINUX_SIGNING_KEY_FINGERPRINT` | Variable | Full 40-digit hexadecimal primary fingerprint, without spaces |
 
-After Tauri builds the packages, the Linux release tool uses `rpmsign` and
-GnuPG to sign the RPM, embed the DEB origin signature and export the public
-key. This keeps the RPM compatible with RPM 4.17 and newer. The tool then
-signs the finished packages with the channel's existing Tauri updater key.
+The Linux release tool exports the channel's public key and bundles it into
+the RPM. After Tauri builds both packages, the tool uses `rpmsign` and GnuPG
+to sign the RPM and embed the DEB origin signature. It checks the bundled
+key against the expected public key. The RPM signature works with RPM 4.17
+and newer. The tool then signs the finished packages with the channel's
+existing Tauri updater key.
 The metadata job downloads the draft assets and verifies both layers of
 signatures before publishing `latest.json`. Keep the channel key stable so
 existing RPM installations continue to trust updates.

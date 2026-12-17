@@ -15,7 +15,8 @@ are used. Reports and build logs are saved in `target/updater-e2e-reports`;
 temporary signing keys are deleted and never uploaded.
 
 GitHub Actions runs this on macOS (`.app.tar.gz`), Windows (per-user NSIS) and Linux
-(DEB), matching Wizard's released package formats. Linux and Windows runs are
+(DEB). The separate [Linux package tests](../linux-packages.sh) exercise the
+RPM update helper and signature checks. Linux and Windows fixture runs are
 restricted to ephemeral GitHub runners because their installers register the
 fixture with the OS. The Linux job grants the runner permission to run `dpkg`
 through polkit so the real Tauri installer can proceed without an interactive

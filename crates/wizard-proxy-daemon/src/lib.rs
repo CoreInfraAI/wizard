@@ -76,6 +76,16 @@ pub struct UpdateGuard {
     restore_service: bool,
 }
 
+/// RPM replaces the binary in place and the upgrade script leaves the user
+/// service alone. Keep it serving traffic until the new GUI checks its version.
+#[cfg(target_os = "linux")]
+pub async fn guard_rpm_update() -> UpdateGuard {
+    UpdateGuard {
+        _lock: SYNC_LOCK.lock().await,
+        restore_service: false,
+    }
+}
+
 /// Stop and unregister the service after downloading and verifying an update.
 /// Failure must abort installation. Removal can fail after it has already stopped
 /// the service, so failure first restores it on a best-effort basis.

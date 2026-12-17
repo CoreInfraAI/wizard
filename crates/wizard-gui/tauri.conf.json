@@ -67,7 +67,10 @@
         "preRemoveScript": "linux/prerm"
       },
       "rpm": {
+        "depends": ["/usr/bin/pkexec"],
         "files": {
+          "/usr/libexec/coreinfra-wizard-update": "linux/update-rpm",
+          "/usr/share/polkit-1/actions/ai.coreinfra.wizard.update.policy": "linux/ai.coreinfra.wizard.update.policy",
           "/usr/lib/systemd/user/default.target.d/wizard-proxy.conf": "linux/wizard-proxy.conf",
           "/usr/lib/systemd/user/wizard-proxy.service": "linux/wizard-proxy.service"
         },

@@ -27,6 +27,9 @@ pub(crate) enum UpdateState {
     Installing {
         version: String,
     },
+    Deferred {
+        version: String,
+    },
     UpToDate,
     Failed {
         message: String,
@@ -37,6 +40,8 @@ pub(crate) enum UpdateState {
 mod automatic;
 #[cfg(feature = "updater-e2e")]
 pub(crate) mod fixture;
+#[cfg(target_os = "linux")]
+mod rpm;
 
 #[derive(Default)]
 pub(crate) struct ActivityGate(Arc<tokio::sync::RwLock<()>>);
@@ -98,14 +103,31 @@ impl automatic::Backend for NativeBackend {
     ) -> Result<DownloadedUpdate> {
         download_update(candidate, state).await
     }
-    async fn install(&self, download: DownloadedUpdate) -> Result<InstalledUpdate> {
+    async fn install(&self, download: DownloadedUpdate) -> Result<Option<InstalledUpdate>> {
         let activity = Arc::clone(&self.app.state::<ActivityGate>().0)
             .write_owned()
             .await;
         let manage_proxy = true;
         #[cfg(feature = "updater-e2e")]
         let manage_proxy = manage_proxy && !self.isolated_fixture;
-        install_downloaded_update(download, activity, manage_proxy).await
+        #[cfg(target_os = "linux")]
+        if tauri::utils::platform::bundle_type() == Some(tauri::utils::config::BundleType::Rpm) {
+            let proxy = if manage_proxy {
+                Some(wizard_proxy_daemon::guard_rpm_update().await)
+            } else {
+                None
+            };
+            if !rpm::install(&download.bytes).await? {
+                return Ok(None);
+            }
+            return Ok(Some(InstalledUpdate {
+                _activity: activity,
+                proxy,
+            }));
+        }
+        install_downloaded_update(download, activity, manage_proxy)
+            .await
+            .map(Some)
     }
     fn restart(&self, _installed: InstalledUpdate) -> Result<()> {
         // Both lifecycle guards remain held until exit, including on Windows where
@@ -176,7 +198,7 @@ fn start_backend(backend: NativeBackend, first_run: bool) -> Result<()> {
     }
     tauri::async_runtime::spawn(async move {
         loop {
-            run_cycle(&backend).await;
+            run_cycle(&backend, automatic::Trigger::Timer).await;
             let failed = matches!(
                 backend
                     .app
@@ -202,12 +224,12 @@ fn start_backend(backend: NativeBackend, first_run: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_cycle(backend: &NativeBackend) {
+async fn run_cycle(backend: &NativeBackend, trigger: automatic::Trigger) {
     let state = backend.app.state::<Arc<RevisionSignal<UpdateState>>>();
     backend
         .app
         .state::<automatic::Coordinator>()
-        .run(backend, &state)
+        .run(backend, &state, trigger)
         .await;
 }
 
@@ -228,12 +250,12 @@ pub(crate) fn retry_update_check(app: tauri::AppHandle) {
         app.state::<Arc<RevisionSignal<UpdateState>>>()
             .current()
             .state,
-        UpdateState::Failed { .. }
+        UpdateState::Failed { .. } | UpdateState::Deferred { .. }
     ) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        run_cycle(&NativeBackend::new(app)).await;
+        run_cycle(&NativeBackend::new(app), automatic::Trigger::Retry).await;
     });
 }
 

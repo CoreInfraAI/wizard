@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Sign and verify both packages, or verify downloaded release assets.
+# Export the channel key before bundling, then sign or verify the finished packages.
 set -euo pipefail
 export LC_ALL=C
 export -n LINUX_SIGNING_PRIVATE_KEY LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE
-action=$1 deb=$2 rpm=$3 public_key=$4
+action=$1
+if [[ $action == export-key ]]; then
+    public_key=$2
+else
+    deb=$2 rpm=$3 public_key=$4
+fi
 deb_members=(debian-binary control.tar.gz data.tar.gz)
 
 # Never use the runner's trusted keys, GPG agent or RPM database.
@@ -11,7 +16,7 @@ GNUPGHOME=$(mktemp -d)
 export GNUPGHOME
 trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
 
-if [[ $action == sign ]]; then
+if [[ $action == sign || $action == export-key ]]; then
     gpg --batch --import <<< "${LINUX_SIGNING_PRIVATE_KEY:?}"
 elif [[ $action == verify ]]; then
     gpg --batch --import "$public_key"
@@ -27,9 +32,12 @@ if [[ $fingerprint != "${LINUX_SIGNING_KEY_FINGERPRINT:?}" ]]; then
     exit 1
 fi
 
-if [[ $action == sign ]]; then
+if [[ $action == export-key ]]; then
     gpg --batch --armor --export "$fingerprint" > "$public_key"
+    exit 0
+fi
 
+if [[ $action == sign ]]; then
     # RPM 4.17 rejects the OpenPGP packets from Tauri 2.11.4's built-in
     # signer. Its rpmsign also splits filenames containing spaces.
     cp "$rpm" "$GNUPGHOME/package.rpm"
@@ -68,3 +76,14 @@ rpmkeys --dbpath "$GNUPGHOME/rpm" --import "$GNUPGHOME/key.asc"
 rpmkeys --dbpath "$GNUPGHOME/rpm" --define '_pkgverify_level all' \
     --checksig --verbose "$rpm" | tee "$GNUPGHOME/rpm-check"
 grep -Eiq 'signature.*: OK$' "$GNUPGHOME/rpm-check"
+
+# Only the previously installed key may authorize an upgrade. Make sure a
+# release cannot strand the next update by omitting or replacing that key.
+key_path=/usr/share/coreinfra-wizard/keys/release.key
+digest=$(sha256sum "$GNUPGHOME/key.asc")
+packaged=$(rpm --dbpath "$GNUPGHOME/rpm" -qp --qf '[%{FILENAMES} %{FILEDIGESTS}\n]' "$rpm" |
+    awk '/^\/usr\/share\/coreinfra-wizard\/keys\/.*\.key /')
+if [[ $packaged != "$key_path ${digest%% *}" ]]; then
+    echo "Expected exactly the channel public key in the Wizard RPM key directory" >&2
+    exit 1
+fi

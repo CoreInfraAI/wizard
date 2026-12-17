@@ -1,0 +1,20 @@
+#!/bin/sh
+# pkexec supplies a clean environment. Take only the open package on stdin,
+# never a path or RPM options supplied by the calling user.
+set -eu
+[ "$#" -eq 0 ] && [ -f /dev/stdin ] || exit 2
+umask 077
+work=$(mktemp -d /var/tmp/coreinfra-wizard.XXXXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+cat > "$work/update.rpm"
+
+# The authorization dialog permits only a Wizard update. Even a different
+# package signed by the same publisher must not be installed here.
+keydir=/usr/share/coreinfra-wizard/keys
+[ -f "$keydir/release.key" ] || exit 1
+set -- --define '_keyring fs' --define "_keyringpath $keydir" \
+    --define '_pkgverify_level all' --nomanifest
+name=$(/usr/bin/rpm "$@" -qp --qf '%{NAME}' "$work/update.rpm")
+[ "$name" = core-infra-wizard ] || exit 1
+# Verify the private copy again as part of the privileged transaction.
+/usr/bin/rpm "$@" -U "$work/update.rpm"
