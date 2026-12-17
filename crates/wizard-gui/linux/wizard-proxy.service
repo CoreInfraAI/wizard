@@ -4,5 +4,5 @@ Description=CoreInfra Wizard local proxy
 ConditionPathExists=%E/ai.coreinfra.wizard/config.toml
 
 [Service]
-ExecStart=/usr/bin/wizard --proxy
+ExecStart=/usr/bin/coreinfra-wizard --proxy
 TimeoutStopSec=10s

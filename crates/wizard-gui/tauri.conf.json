@@ -60,16 +60,25 @@
     "createUpdaterArtifacts": false,
     "linux": {
       "deb": {
+        "desktopTemplate": "linux/wizard.desktop",
+        "conflicts": ["core-infra-wizard"],
+        "replaces": ["core-infra-wizard"],
+        "provides": ["core-infra-wizard"],
         "files": {
+          "/usr/bin/wizard": "linux/wizard",
+          "/usr/share/metainfo/ai.coreinfra.wizard.metainfo.xml": "linux/ai.coreinfra.wizard.metainfo.xml",
           "/usr/lib/systemd/user/default.target.d/wizard-proxy.conf": "linux/wizard-proxy.conf",
           "/usr/lib/systemd/user/wizard-proxy.service": "linux/wizard-proxy.service"
         },
         "preRemoveScript": "linux/prerm"
       },
       "rpm": {
+        "desktopTemplate": "linux/wizard.desktop",
+        "obsoletes": ["core-infra-wizard"],
         "depends": ["/usr/bin/pkexec"],
         "files": {
           "/usr/libexec/coreinfra-wizard-update": "linux/update-rpm",
+          "/usr/share/metainfo/ai.coreinfra.wizard.metainfo.xml": "linux/ai.coreinfra.wizard.metainfo.xml",
           "/usr/share/polkit-1/actions/ai.coreinfra.wizard.update.policy": "linux/ai.coreinfra.wizard.update.policy",
           "/usr/lib/systemd/user/default.target.d/wizard-proxy.conf": "linux/wizard-proxy.conf",
           "/usr/lib/systemd/user/wizard-proxy.service": "linux/wizard-proxy.service"

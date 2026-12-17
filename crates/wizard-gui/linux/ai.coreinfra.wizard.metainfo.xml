@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ai.coreinfra.wizard</id>
+  <pkgname>coreinfra-wizard</pkgname>
+  <name>CoreInfra Wizard</name>
+  <summary>Connect your AI agents to CoreInfra</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MPL-2.0</project_license>
+  <developer id="ai.coreinfra">
+    <name>CoreInfra</name>
+  </developer>
+  <description>
+    <p>Sign in to CoreInfra Hub, configure agents such as Codex and Claude Code, and manage the local proxy.</p>
+  </description>
+  <launchable type="desktop-id">coreinfra-wizard.desktop</launchable>
+  <url type="homepage">https://github.com/CoreInfraAI/wizard</url>
+  <provides>
+    <binary>coreinfra-wizard</binary>
+  </provides>
+</component>

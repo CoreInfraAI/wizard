@@ -1,4 +1,6 @@
 {
+  "productName": "coreinfra-wizard",
+  "mainBinaryName": "coreinfra-wizard",
   "bundle": {
     "category": "Utility",
     "homepage": "https://github.com/CoreInfraAI/wizard",

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=CoreInfra Wizard
+Comment={{comment}}
+Categories={{categories}}
+Exec={{exec}}
+StartupWMClass={{exec}}
+Icon={{icon}}
+Terminal=false
+Type=Application

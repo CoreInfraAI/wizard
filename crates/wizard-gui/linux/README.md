@@ -20,8 +20,7 @@ You can also double-click the RPM if GNOME Software handles local packages.
 It may ask for administrator approval before showing the details and label
 local packages **Potentially Unsafe**. If Software opens **Explore**, go back
 to Files and double-click the RPM again. If it still does not open or you see
-**Not authorized**, use the DNF command above. After installation, launch
-**CoreInfra Wizard** from the applications menu.
+**Not authorized**, use the DNF command above.
 
 Fedora may report `skipped OpenPGP checks` for a local file, even when it is
 signed. That means DNF did not authenticate this download. If your organization
@@ -38,6 +37,11 @@ To have APT fetch missing dependencies, use
 the DEB in Ubuntu App Center, it may label a local file **Unknown publisher**
 even when the package is signed.
 
+On either system, open **CoreInfra Wizard** from the applications menu or
+run `coreinfra-wizard` in a terminal. GNOME Software may show the package
+name `coreinfra-wizard` when you open the downloaded file. After installation,
+you can also choose **Installed → CoreInfra Wizard → Open**.
+
 ## RPM updates
 
 Wizard checks its updater signature and verifies the new RPM against the public
@@ -51,7 +55,8 @@ deferred update in the sidebar and choose **Установить**, or restart W
 If the authorization dialog never appears, launch Wizard from the desktop's
 application menu. A remote shell may lack a graphical authentication agent.
 If you change channels, the signing key changes, or your old RPM has no bundled
-key, verify and install the new package manually once.
+key, verify and install the new package manually once. Also use DNF once to
+replace a preview RPM named `core-infra-wizard` with `coreinfra-wizard`.
 
 ## Verify the first download
 

@@ -8,19 +8,20 @@ trap 'gpgconf --kill gpg-agent || true; rm -rf "$work"' EXIT
 mkdir -m 700 "$GNUPGHOME"
 unset TAURI_SIGNING_RPM_KEY TAURI_SIGNING_RPM_KEY_PASSPHRASE
 
-target=x86_64-unknown-linux-gnu
+target=$(rustc --print host-tuple)
 release="$CARGO_TARGET_DIR/$target/release"
 mkdir -p "$release"
-cp /bin/true "$release/wizard"
-printf __TAURI_BUNDLE_TYPE_VAR_UNK >> "$release/wizard"
+cp /bin/true "$release/coreinfra-wizard"
+printf __TAURI_BUNDLE_TYPE_VAR_UNK >> "$release/coreinfra-wizard"
 bundle() {
     node wizard-ui/node_modules/@tauri-apps/cli/tauri.js bundle --target "$target" --bundles "$@"
 }
 bundle_rpm() {
-    local key_file=$1 product=${2:-CoreInfra Wizard}
-    bundle rpm --config "$(node -e 'console.log(JSON.stringify({productName:process.argv[2],bundle:{linux:{rpm:{files:{
+    local key_file=$1
+    shift
+    bundle rpm --config "$(node -e 'console.log(JSON.stringify({bundle:{linux:{rpm:{files:{
         "/usr/share/coreinfra-wizard/keys/release.key":process.argv[1]
-    }}}}}))' "$key_file" "$product")"
+    }}}}}))' "$key_file")" "$@"
 }
 bundle deb
 cp "$release"/bundle/deb/*.deb "$work/unsigned.deb"
@@ -41,7 +42,7 @@ cp "$work/unsigned.rpm" "$rpm"
 LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
     bash linux/packages.sh sign "$deb" "$rpm" "$key"
 # The update helper must reject a different app even with a valid signature.
-bundle_rpm "$key" "Other App"
+bundle_rpm "$key" --config '{"productName":"Other App"}'
 cp "$release"/bundle/rpm/Other*.rpm "$work/unrelated.rpm"
 cp "$work/unsigned.deb" "$work/unrelated.deb"
 LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
@@ -78,7 +79,7 @@ cp "$work/unsigned.deb" "$work/other.deb"
 LINUX_SIGNING_KEY_FINGERPRINT="$other" LINUX_SIGNING_PRIVATE_KEY="$secret" \
     bash linux/packages.sh export-key "$work/other.asc"
 bundle_rpm "$work/other.asc"
-cp "$release"/bundle/rpm/CoreInfra*.rpm "$work/other.rpm"
+cp "$release"/bundle/rpm/coreinfra-wizard-*.rpm "$work/other.rpm"
 LINUX_SIGNING_KEY_FINGERPRINT="$other" LINUX_SIGNING_PRIVATE_KEY="$secret" \
     LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
     bash linux/packages.sh sign "$work/other.deb" "$work/other.rpm" "$work/other.asc"
@@ -137,16 +138,41 @@ dpkg-deb --extract "$deb" "$work/deb"
 dpkg-deb --control "$deb" "$work/control"
 cmp linux/prerm "$work/control/prerm"
 rpmkeys --dbpath "$work/rpmdb" --import "$key"
+rpm --dbpath "$work/rpmdb" -qp --qf '%{NAME}\n' "$rpm" | grep -Fx coreinfra-wizard
+rpm --dbpath "$work/rpmdb" -qp --obsoletes "$rpm" | grep -Fx core-infra-wizard
+test "$(dpkg-deb -f "$deb" Package)" = coreinfra-wizard
+for field in Conflicts Replaces Provides; do
+    test "$(dpkg-deb -f "$deb" "$field")" = core-infra-wizard
+done
+test -x "$work/deb/usr/bin/coreinfra-wizard"
+test -x "$work/deb/usr/bin/wizard"
+cmp linux/wizard "$work/deb/usr/bin/wizard"
+desktop=/usr/share/applications/coreinfra-wizard.desktop
+metainfo=/usr/share/metainfo/ai.coreinfra.wizard.metainfo.xml
+grep -Fq '<name>CoreInfra Wizard</name>' "$work/deb$metainfo"
+grep -Fq '<pkgname>coreinfra-wizard</pkgname>' "$work/deb$metainfo"
+grep -Fq "<launchable type=\"desktop-id\">${desktop##*/}</launchable>" "$work/deb$metainfo"
+for line in 'Name=CoreInfra Wizard' 'Exec=coreinfra-wizard' 'Icon=coreinfra-wizard' 'StartupWMClass=coreinfra-wizard'; do
+    grep -Fx "$line" "$work/deb$desktop"
+done
 rpm --dbpath "$work/rpmdb" -qp --qf '%{SUMMARY}\n' "$rpm" | grep -Fx 'Connect your AI agents to CoreInfra'
 dpkg-deb -f "$deb" Description | grep -Fx 'Connect your AI agents to CoreInfra'
 rpm --dbpath "$work/rpmdb" -qp --qf '%{PREUN}' "$rpm" | cmp linux/prerm -
 rpm --dbpath "$work/rpmdb" -qpl "$rpm" > "$work/files"
 grep -Fx '/usr/share/coreinfra-wizard/keys/release.key' "$work/files"
 grep -Fx '/usr/share/polkit-1/actions/ai.coreinfra.wizard.update.policy' "$work/files"
-rpm --dbpath "$work/rpmdb" -qp --qf '[%{FILENAMES} %{FILEMODES:perms}\n]' "$rpm" |
-    grep -Fx '/usr/libexec/coreinfra-wizard-update -rwxr-xr-x'
+rpm --dbpath "$work/rpmdb" -qp --qf '[%{FILENAMES} %{FILEMODES:perms}\n]' "$rpm" > "$work/modes"
+grep -Fx '/usr/libexec/coreinfra-wizard-update -rwxr-xr-x' "$work/modes"
+grep -Fx '/usr/bin/coreinfra-wizard -rwxr-xr-x' "$work/modes"
 rpm --dbpath "$work/rpmdb" -qpR "$rpm" | grep -Fx /usr/bin/pkexec
 units=/usr/lib/systemd/user
+# Both packages must ship identical desktop metadata, icons and proxy units.
+rpm --dbpath "$work/rpmdb" -qp --qf '[%{FILENAMES} %{FILEDIGESTS}\n]' "$rpm" > "$work/digests"
+for file in "$desktop" "$metainfo" /usr/share/icons/hicolor/128x128/apps/coreinfra-wizard.png "$units/wizard-proxy.service"; do
+    digest=$(sha256sum "$work/deb$file")
+    grep -Fx "$file ${digest%% *}" "$work/digests"
+done
+grep -Fx 'ExecStart=/usr/bin/coreinfra-wizard --proxy' "$work/deb$units/wizard-proxy.service"
 for file in wizard-proxy.service default.target.d/wizard-proxy.conf; do
     grep -Fx "$units/$file" "$work/files"
     cmp "linux/${file##*/}" "$work/deb$units/$file"

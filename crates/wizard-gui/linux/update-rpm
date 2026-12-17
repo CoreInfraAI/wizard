@@ -15,6 +15,6 @@ keydir=/usr/share/coreinfra-wizard/keys
 set -- --define '_keyring fs' --define "_keyringpath $keydir" \
     --define '_pkgverify_level all' --nomanifest
 name=$(/usr/bin/rpm "$@" -qp --qf '%{NAME}' "$work/update.rpm")
-[ "$name" = core-infra-wizard ] || exit 1
+[ "$name" = coreinfra-wizard ] || exit 1
 # Verify the private copy again as part of the privileged transaction.
 /usr/bin/rpm "$@" -U "$work/update.rpm"

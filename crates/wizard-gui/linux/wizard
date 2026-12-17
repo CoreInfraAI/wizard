@@ -1,0 +1,3 @@
+#!/bin/sh
+# Earlier DEB releases restart after an update using the original executable path.
+exec /usr/bin/coreinfra-wizard "$@"
