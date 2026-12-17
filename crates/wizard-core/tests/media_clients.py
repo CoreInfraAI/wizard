@@ -125,7 +125,7 @@ async def python_client(profile, existing_job):
         async with Client(streamable_http_client(local["url"], http_client=http)) as wizard:
             assert {t.name for t in (await wizard.list_tools()).tools} == MEDIA_TOOLS
             models = await wizard.call_tool("video_models", {})
-            assert len(models.structured_content["models"]) == 3
+            assert len(models.structured_content["models"]) == 7
             voices = await wizard.call_tool("speech_models", {})
             assert not voices.is_error, voices
             speech = voices.structured_content["models"]
