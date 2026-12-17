@@ -613,6 +613,21 @@ describe("shared installation flow", () => {
 });
 
 describe("application transitions", () => {
+  it("offers a manual retry after dismissing the system update prompt", async () => {
+    const user = userEvent.setup();
+    launch("ready", "/overview", (mock) => {
+      mock.update.publish({ status: "deferred", version: "1.1.2" });
+    });
+    await user.click(await screen.findByRole("button", { name: "Открыть установку Wizard" }));
+    const dialog = await screen.findByRole("dialog", { name: "Обновление Wizard" });
+    expect(within(dialog).getByText("Обновление отложено")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Для установки версии 1\.1\.2 нужно подтверждение администратора/)).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(environment.calls).not.toContain("retry_update_check");
+    await user.click(within(dialog).getByRole("button", { name: "Установить" }));
+    await waitFor(() => expect(environment.calls).toContain("retry_update_check"));
+  });
+
   it("updates Wizard automatically and keeps running when its progress dialog closes", async () => {
     const user = userEvent.setup();
     launch("wizard_update", "/overview");

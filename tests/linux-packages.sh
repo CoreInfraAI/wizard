@@ -13,24 +13,39 @@ release="$CARGO_TARGET_DIR/$target/release"
 mkdir -p "$release"
 cp /bin/true "$release/wizard"
 printf __TAURI_BUNDLE_TYPE_VAR_UNK >> "$release/wizard"
-for format in deb rpm; do
-    node wizard-ui/node_modules/@tauri-apps/cli/tauri.js bundle --target "$target" --bundles "$format"
-done
+bundle() {
+    node wizard-ui/node_modules/@tauri-apps/cli/tauri.js bundle --target "$target" --bundles "$@"
+}
+bundle_rpm() {
+    local key_file=$1 product=${2:-CoreInfra Wizard}
+    bundle rpm --config "$(node -e 'console.log(JSON.stringify({productName:process.argv[2],bundle:{linux:{rpm:{files:{
+        "/usr/share/coreinfra-wizard/keys/release.key":process.argv[1]
+    }}}}}))' "$key_file" "$product")"
+}
+bundle deb
 cp "$release"/bundle/deb/*.deb "$work/unsigned.deb"
-cp "$release"/bundle/rpm/*.rpm "$work/unsigned.rpm"
 deb="$work/Wizard test.deb"
 rpm="$work/Wizard test.rpm"
 key="$work/public.asc"
 cp "$work/unsigned.deb" "$deb"
-cp "$work/unsigned.rpm" "$rpm"
 
 gpg --batch --pinentry-mode loopback --passphrase fixture \
     --quick-generate-key 'Wizard test <fixture@example.invalid>' rsa3072 sign 1d
 fingerprint=$(gpg --batch --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10 }')
 export LINUX_SIGNING_KEY_FINGERPRINT="$fingerprint"
 secret=$(gpg --batch --pinentry-mode loopback --passphrase fixture --armor --export-secret-keys)
+LINUX_SIGNING_PRIVATE_KEY="$secret" bash linux/packages.sh export-key "$key"
+bundle_rpm "$key"
+cp "$release"/bundle/rpm/*.rpm "$work/unsigned.rpm"
+cp "$work/unsigned.rpm" "$rpm"
 LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
     bash linux/packages.sh sign "$deb" "$rpm" "$key"
+# The update helper must reject a different app even with a valid signature.
+bundle_rpm "$key" "Other App"
+cp "$release"/bundle/rpm/Other*.rpm "$work/unrelated.rpm"
+cp "$work/unsigned.deb" "$work/unrelated.deb"
+LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
+    bash linux/packages.sh sign "$work/unrelated.deb" "$work/unrelated.rpm" "$key"
 unset secret
 grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$key"
 bash linux/packages.sh verify "$deb" "$rpm" "$key"
@@ -60,21 +75,77 @@ other=$(gpg --batch --with-colons --fingerprint |
     awk -F: -v pinned="$fingerprint" '$1 == "fpr" && $10 != pinned { print $10 }')
 secret=$(gpg --batch --pinentry-mode loopback --passphrase fixture --armor --export-secret-keys "$other")
 cp "$work/unsigned.deb" "$work/other.deb"
-cp "$work/unsigned.rpm" "$work/other.rpm"
+LINUX_SIGNING_KEY_FINGERPRINT="$other" LINUX_SIGNING_PRIVATE_KEY="$secret" \
+    bash linux/packages.sh export-key "$work/other.asc"
+bundle_rpm "$work/other.asc"
+cp "$release"/bundle/rpm/CoreInfra*.rpm "$work/other.rpm"
 LINUX_SIGNING_KEY_FINGERPRINT="$other" LINUX_SIGNING_PRIVATE_KEY="$secret" \
     LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
     bash linux/packages.sh sign "$work/other.deb" "$work/other.rpm" "$work/other.asc"
+# A correctly signed build must still fail if it would replace its own update
+# key with a different channel's key.
+cp "$work/unsigned.deb" "$work/mismatch.deb"
+cp "$work/unsigned.rpm" "$work/mismatch.rpm"
+if LINUX_SIGNING_KEY_FINGERPRINT="$other" LINUX_SIGNING_PRIVATE_KEY="$secret" \
+    LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
+    bash linux/packages.sh sign "$work/mismatch.deb" "$work/mismatch.rpm" "$work/other.asc" \
+    > "$work/mismatch.log" 2>&1; then
+    echo "Unexpectedly signed an RPM with a mismatched update key" >&2
+    exit 1
+fi
+grep -Fq 'Expected exactly the channel public key' "$work/mismatch.log"
 unset secret
 { cat "$key"; printf ' '; cat "$work/other.asc"; } > "$work/two-keys.asc"
 bash linux/packages.sh verify "$deb" "$rpm" "$work/two-keys.asc"
 expect_rejection "$deb" "$work/other.rpm" "$work/two-keys.asc"
 
+# The machine's normal RPM database may trust other publishers. Even then,
+# only the key installed with Wizard may authorize a Wizard update.
+rpmkeys --dbpath "$work/machine-db" --import "$work/other.asc"
+rpmkeys --dbpath "$work/machine-db" --define '_pkgverify_level all' --checksig "$work/other.rpm"
+mkdir "$work/keys-installed"
+cp "$key" "$work/keys-installed/release.key"
+sed -e "s|^keydir=.*|keydir=$work/keys-installed|" \
+    -e "s|^/usr/bin/rpm |/usr/bin/rpm --dbpath $work/machine-db --test --nodeps |" \
+    linux/update-rpm > "$work/update-rpm"
+grep -q -- '--test --nodeps' "$work/update-rpm"
+sh "$work/update-rpm" < "$rpm"
+if sh "$work/update-rpm" --nosignature < "$rpm"; then
+    echo "The update helper accepted extra arguments" >&2
+    exit 1
+fi
+if sh "$work/update-rpm" < /dev/null; then
+    echo "The update helper accepted a non-regular input" >&2
+    exit 1
+fi
+# RPM can otherwise treat a text file as a list of packages to install.
+cp "$rpm" "$work/valid.rpm"
+printf '%s\n' "$work/valid.rpm" > "$work/manifest.rpm"
+for invalid in unsigned other corrupt unrelated manifest; do
+    if sh "$work/update-rpm" < "$work/$invalid.rpm"; then
+        echo "RPM accepted an invalid update ($invalid)" >&2
+        exit 1
+    fi
+done
+mv "$work/keys-installed/release.key" "$work/removed.key"
+if sh "$work/update-rpm" < "$rpm"; then
+    echo "The update helper accepted a package without its installed key" >&2
+    exit 1
+fi
+
 dpkg-deb --extract "$deb" "$work/deb"
 dpkg-deb --control "$deb" "$work/control"
 cmp linux/prerm "$work/control/prerm"
 rpmkeys --dbpath "$work/rpmdb" --import "$key"
+rpm --dbpath "$work/rpmdb" -qp --qf '%{SUMMARY}\n' "$rpm" | grep -Fx 'Connect your AI agents to CoreInfra'
+dpkg-deb -f "$deb" Description | grep -Fx 'Connect your AI agents to CoreInfra'
 rpm --dbpath "$work/rpmdb" -qp --qf '%{PREUN}' "$rpm" | cmp linux/prerm -
 rpm --dbpath "$work/rpmdb" -qpl "$rpm" > "$work/files"
+grep -Fx '/usr/share/coreinfra-wizard/keys/release.key' "$work/files"
+grep -Fx '/usr/share/polkit-1/actions/ai.coreinfra.wizard.update.policy' "$work/files"
+rpm --dbpath "$work/rpmdb" -qp --qf '[%{FILENAMES} %{FILEMODES:perms}\n]' "$rpm" |
+    grep -Fx '/usr/libexec/coreinfra-wizard-update -rwxr-xr-x'
+rpm --dbpath "$work/rpmdb" -qpR "$rpm" | grep -Fx /usr/bin/pkexec
 units=/usr/lib/systemd/user
 for file in wizard-proxy.service default.target.d/wizard-proxy.conf; do
     grep -Fx "$units/$file" "$work/files"

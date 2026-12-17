@@ -46,6 +46,9 @@ wizard-system-proxy.workspace = true
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
+
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tauri = { workspace = true, features = ["tray-icon"] }
 tauri-plugin-autostart.workspace = true

@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "category": "Utility",
+    "homepage": "https://github.com/CoreInfraAI/wizard",
+    "shortDescription": "Connect your AI agents to CoreInfra",
+    "longDescription": "CoreInfra Wizard helps you sign in to CoreInfra Hub, configure agents such as Codex and Claude Code, and manage the local proxy."
+  }
+}

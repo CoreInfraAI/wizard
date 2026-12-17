@@ -9,6 +9,7 @@ export type UpdateState =
   | { status: "checking" }
   | { status: "downloading"; version: string; received: number; total: number | null }
   | { status: "installing"; version: string }
+  | { status: "deferred"; version: string }
   | { status: "up_to_date" }
   | { status: "failed"; message: string; version?: string | null };
 
