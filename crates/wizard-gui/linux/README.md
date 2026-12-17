@@ -2,9 +2,10 @@
 
 Download the x86_64 package for your distribution from the
 [Wizard releases](https://github.com/CoreInfraAI/wizard/releases).
-Open a terminal in the download folder. On default installations you do not
-need to import a Wizard key. Local package managers can skip signature checks,
-so [verify the first download](#verify-the-first-download) before installing.
+On default installations you do not need to import a system-wide Wizard key.
+Local package managers can skip signature checks, so
+[verify the first download](#verify-the-first-download) before installing.
+Run the commands below from the download folder.
 
 ## Install
 
@@ -26,37 +27,50 @@ Fedora may report `skipped OpenPGP checks` for a local file, even when it is
 signed. That means DNF did not authenticate this download. If your organization
 requires trusted keys for local RPMs, follow its software installation policy.
 
-**Ubuntu** can install the DEB directly when its dependencies are present.
+**Ubuntu** can open the DEB with a double-click if App Center handles local
+packages. It may show **Unknown publisher** and **Potentially unsafe** even
+when the DEB is signed. After verifying the file, select **Install**, confirm
+the third-party software warning and authenticate.
+
+If there is no handler, or you prefer the terminal, use `dpkg` when the
+dependencies are already installed.
 
 ```sh
 sudo dpkg -i ./CoreInfra-Wizard-linux-amd64.deb
 ```
 
 To have APT fetch missing dependencies, use
-`sudo apt install ./CoreInfra-Wizard-linux-amd64.deb` instead. If you open
-the DEB in Ubuntu App Center, it may label a local file **Unknown publisher**
-even when the package is signed.
+`sudo apt install ./CoreInfra-Wizard-linux-amd64.deb` instead.
 
 On either system, open **CoreInfra Wizard** from the applications menu or
 run `coreinfra-wizard` in a terminal. GNOME Software may show the package
 name `coreinfra-wizard` when you open the downloaded file. After installation,
 you can also choose **Installed → CoreInfra Wizard → Open**.
 
-## RPM updates
+## Automatic updates
 
-Wizard checks its updater signature and verifies the new RPM against the public
-key installed at `/usr/share/coreinfra-wizard/keys/release.key`. A system dialog
-asks an administrator to approve the update. The installer checks the package
-name and verifies the RPM again using only Wizard's key. Wizard restarts
-automatically. The system RPM keyring stays unchanged.
+Wizard checks for updates at launch and hourly while running. It downloads
+the matching package and verifies its Tauri updater signature before asking
+for administrator approval through the system dialog. On Ubuntu, approving
+the update runs `dpkg -i`. Wizard restarts after a successful installation.
 
-Cancelling leaves the current version and proxy running. To retry, open the
-deferred update in the sidebar and choose **Установить**, or restart Wizard.
-If the authorization dialog never appears, launch Wizard from the desktop's
-application menu. A remote shell may lack a graphical authentication agent.
-If you change channels, the signing key changes, or your old RPM has no bundled
-key, verify and install the new package manually once. Also use DNF once to
-replace a preview RPM named `core-infra-wizard` with `coreinfra-wizard`.
+The proxy keeps running while the dialog is open. Cancelling leaves the
+current version running and defers the update. To retry, open the deferred
+update in the sidebar and choose **Установить** (Install), or restart Wizard.
+If the dialog never appears, launch Wizard from the desktop's application
+menu. A remote shell may lack a graphical authentication agent. On minimal
+Ubuntu systems, install `pkexec` with `sudo apt install pkexec` if missing.
+
+### RPM updates
+
+Wizard also verifies the RPM against the public key installed at
+`/usr/share/coreinfra-wizard/keys/release.key`. After approval, the installer
+checks the package name and verifies the RPM again using only Wizard's key.
+The system RPM keyring stays unchanged.
+
+If you change channels, the signing key changes, or your old RPM has no
+bundled key, verify and install the new package manually once. Also use DNF
+once to replace a preview RPM named `core-infra-wizard` with `coreinfra-wizard`.
 
 ## Verify the first download
 
