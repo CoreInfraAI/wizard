@@ -86,19 +86,19 @@ enum Commands {
         #[arg(long)]
         directory: PathBuf,
     },
-    /// Wait for the notarization submitted by `release-build --notarize-dir`, then staple
-    /// the disk image and upload it to a GitHub draft release.
+    /// Wait for the notarizations submitted by `release-build --notarize-dir`, then staple
+    /// the disk images and upload them to a GitHub draft release.
     ReleaseNotarize {
         /// GitHub repository in `owner/name` format.
         #[arg(long)]
         repository: String,
-        /// Numeric ID of the GitHub draft release containing the macOS updater archive.
+        /// Numeric ID of the GitHub draft release containing the macOS updater archives.
         #[arg(long)]
         release_id: u64,
-        /// Rust target triple of the bundles.
-        #[arg(long)]
-        target: String,
-        /// Directory staged by `release-build --notarize-dir`.
+        /// Rust target triple of the bundles. Repeat for each macOS target.
+        #[arg(long = "target", required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Directory holding what `release-build --notarize-dir` staged for the targets.
         #[arg(long)]
         notarize_dir: PathBuf,
     },
@@ -169,9 +169,9 @@ fn main() -> Result<()> {
         Commands::ReleaseNotarize {
             repository,
             release_id,
-            target,
+            targets,
             notarize_dir,
-        } => release::notarize(&paths, &repository, release_id, &target, &notarize_dir),
+        } => release::notarize(&paths, &repository, release_id, &targets, &notarize_dir),
         Commands::LatestJson {
             dev,
             repository,
@@ -221,6 +221,32 @@ fn notarize_dir_replaces_apple_sign() {
     ];
     assert!(Cli::try_parse_from(notarize.iter().chain(&["--notarize-dir", "notarize"])).is_ok());
     assert!(Cli::try_parse_from(notarize).is_err());
+}
+
+#[test]
+fn release_notarize_takes_every_macos_target() {
+    let notarize = [
+        "xtask",
+        "release-notarize",
+        "--repository",
+        "owner/name",
+        "--release-id",
+        "1",
+        "--notarize-dir",
+        "notarize",
+    ];
+    let parse = |targets: &[&str]| Cli::try_parse_from(notarize.iter().chain(targets));
+    let targets = [
+        "--target",
+        "aarch64-apple-darwin",
+        "--target",
+        "x86_64-apple-darwin",
+    ];
+    assert!(matches!(
+        parse(&targets).map(|cli| cli.command),
+        Ok(Commands::ReleaseNotarize { targets, .. }) if targets.len() == 2
+    ));
+    assert!(parse(&[]).is_err());
 }
 
 /// Runs the workspace checks used by continuous integration.

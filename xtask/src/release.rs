@@ -13,6 +13,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
 const LINUX_PUBLIC_KEY: &str = "CoreInfra-Wizard-linux.asc";
@@ -246,8 +247,13 @@ fn rpm_package_name(
     Ok(format!("{product_name}-{version}-{release}.{arch}.rpm"))
 }
 
-/// File in the notarization directory that holds the submission ID.
-const NOTARY_SUBMISSION: &str = "notary-submission";
+/// Returns the file that holds the notarization submission ID of a disk image. It is
+/// named after the disk image so that one directory can hold every macOS target.
+fn notary_submission_path(dmg: &Path) -> PathBuf {
+    let mut path = dmg.as_os_str().to_os_string();
+    path.push(".notary-submission");
+    path.into()
+}
 
 /// Returns the release asset name of the macOS disk image.
 fn dmg_name(release_name: &str, arch: &str) -> String {
@@ -524,7 +530,7 @@ pub(crate) fn build(
                 let dmg = notarize_dir.join(dmg_name(&release_name, arch));
                 move_artifact(&dmg_source, &dmg)?;
                 let id = notary.submit(&dmg)?;
-                let submission = notarize_dir.join(NOTARY_SUBMISSION);
+                let submission = notary_submission_path(&dmg);
                 fs::write(&submission, id)
                     .with_context(|| format!("failed to write {}", submission.display()))?;
             } else {
@@ -570,59 +576,90 @@ pub(crate) fn build(
     }
 }
 
-/// Waits for the notarization that [`build`] submitted, staples the disk image from
-/// `notarize_dir`, verifies it together with the updater archive in the draft release,
-/// and only then uploads it to the draft release. Safe to repeat: the draft never holds
-/// an unstapled disk image, and `notarize_dir` keeps the submitted one.
+/// Waits for the notarizations that [`build`] submitted for `targets`. For each target,
+/// staples the disk image from `notarize_dir`, verifies it together with the updater
+/// archive in the draft release, and only then uploads it to the draft release. A target
+/// that fails does not stop the others. Safe to repeat: the draft never holds an
+/// unstapled disk image, and `notarize_dir` keeps the submitted ones.
 pub(crate) fn notarize(
     paths: &Paths,
     repository: &str,
     release_id: u64,
-    target: &str,
+    targets: &[String],
     notarize_dir: &Path,
 ) -> Result<()> {
-    let (platform, arch) = target_names(target)?;
-    if platform != "darwin" {
-        bail!("notarization is only supported for macOS targets");
-    }
     let config: Value = serde_json::from_slice(&fs::read(&paths.tauri_config)?)?;
     let product_name = config["productName"]
         .as_str()
         .context("tauri.conf.json productName must be a string")?;
     let release_name = product_name.replace(' ', "-");
-    let dmg = notarize_dir.join(dmg_name(&release_name, arch));
-    if !dmg.is_file() {
-        bail!("submitted disk image is missing: {}", dmg.display());
-    }
-    let submission = notarize_dir.join(NOTARY_SUBMISSION);
-    let id = fs::read_to_string(&submission)
-        .with_context(|| format!("failed to read {}", submission.display()))?;
-
     let notary = apple::Notary::from_env()?;
-    notary.wait(id.trim())?;
+    // Apple has been processing every submission since its build, so waiting for one
+    // target also gives the others time, and one deadline covers them all.
+    let deadline = Instant::now() + apple::NOTARIZATION_WAIT;
 
-    let release = gh_api_json(&format!("repos/{repository}/releases/{release_id}"))?;
-    if release["draft"].as_bool() != Some(true) {
-        bail!("release {release_id} must still be a draft");
+    let notarize_target = |target: &str| -> Result<()> {
+        let (platform, arch) = target_names(target)?;
+        if platform != "darwin" {
+            bail!("notarization is only supported for macOS targets");
+        }
+        let dmg = notarize_dir.join(dmg_name(&release_name, arch));
+        if !dmg.is_file() {
+            bail!("submitted disk image is missing: {}", dmg.display());
+        }
+        let submission = notary_submission_path(&dmg);
+        let id = fs::read_to_string(&submission)
+            .with_context(|| format!("failed to read {}", submission.display()))?;
+
+        notary.wait(id.trim(), deadline)?;
+
+        let release = gh_api_json(&format!("repos/{repository}/releases/{release_id}"))?;
+        if release["draft"].as_bool() != Some(true) {
+            bail!("release {release_id} must still be a draft");
+        }
+        let tag = release["tag_name"]
+            .as_str()
+            .context("GitHub release has no tag_name")?;
+        let updater_name = format!("{release_name}-darwin-{arch}-update.app.tar.gz");
+        let assets = release["assets"]
+            .as_array()
+            .context("GitHub release assets must be an array")?;
+        let temporary = tempfile::tempdir().context("failed to create temporary directory")?;
+        let updater = temporary.path().join(&updater_name);
+        fs::write(
+            &updater,
+            release_asset_bytes(assets, repository, &updater_name)?,
+        )
+        .with_context(|| format!("failed to write {}", updater.display()))?;
+
+        apple::staple(&dmg)?;
+        notary.verify(&dmg, &updater, &format!("{product_name}.app"))?;
+        gh_release_upload(repository, tag, &dmg)
+    };
+
+    notarize_each(targets, notarize_target)
+}
+
+/// Runs `notarize_target` for every target. A target that fails does not stop the others:
+/// its error is printed when it happens, and the returned error repeats the errors of all
+/// failed targets, one line per target.
+fn notarize_each(
+    targets: &[String],
+    mut notarize_target: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for target in targets {
+        println!("notarizing {target}");
+        if let Err(error) = notarize_target(target) {
+            let failure = format!("{target}: {error:#}");
+            eprintln!("{failure}");
+            failures.push(failure);
+        }
     }
-    let tag = release["tag_name"]
-        .as_str()
-        .context("GitHub release has no tag_name")?;
-    let updater_name = format!("{release_name}-darwin-{arch}-update.app.tar.gz");
-    let assets = release["assets"]
-        .as_array()
-        .context("GitHub release assets must be an array")?;
-    let temporary = tempfile::tempdir().context("failed to create temporary directory")?;
-    let updater = temporary.path().join(&updater_name);
-    fs::write(
-        &updater,
-        release_asset_bytes(assets, repository, &updater_name)?,
-    )
-    .with_context(|| format!("failed to write {}", updater.display()))?;
-
-    apple::staple(&dmg)?;
-    notary.verify(&dmg, &updater, &format!("{product_name}.app"))?;
-    gh_release_upload(repository, tag, &dmg)
+    if !failures.is_empty() {
+        bail!("notarization failed:\n{}", failures.join("\n"));
+    }
+    Ok(())
 }
 
 fn verify_macos_app_signature(app: &Path) -> Result<()> {
@@ -926,5 +963,26 @@ mod tests {
                 .expect("valid RPM package name"),
             "coreinfra-wizard-1.1.1-3.aarch64.rpm"
         );
+    }
+
+    #[test]
+    fn failed_target_does_not_stop_the_others() {
+        let targets = ["first".to_owned(), "second".to_owned()];
+        let mut handled = Vec::new();
+        let error = notarize_each(&targets, |target| {
+            handled.push(target.to_owned());
+            if target == "first" {
+                return Err(anyhow::anyhow!("cause").context("failure"));
+            }
+            Ok(())
+        })
+        .expect_err("the first target fails");
+        assert_eq!(handled, targets);
+        assert_eq!(
+            error.to_string(),
+            "notarization failed:\nfirst: failure: cause"
+        );
+
+        assert!(notarize_each(&targets, |_| Ok(())).is_ok());
     }
 }
