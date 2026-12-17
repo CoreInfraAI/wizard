@@ -7,6 +7,7 @@ const ALLOWED_DESTINATIONS: &[&str] = &[
     "**.openai.com:443",
     "**.chatgpt.com:443",
     "**.oaistatic.com:443",
+    "*.oaiusercontent.com:443",
     "**.claude.com:443",
     "**.claude.ai:443",
     "**.anthropic.com:443",
