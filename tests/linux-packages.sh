@@ -41,6 +41,19 @@ cp "$release"/bundle/rpm/*.rpm "$work/unsigned.rpm"
 cp "$work/unsigned.rpm" "$rpm"
 LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
     bash linux/packages.sh sign "$deb" "$rpm" "$key"
+# A valid signature cannot make a root-only desktop install usable.
+cp "$key" "$work/private-mode.asc"
+chmod 600 "$work/private-mode.asc"
+bundle_rpm "$work/private-mode.asc"
+cp "$release"/bundle/rpm/coreinfra-wizard-*.rpm "$work/private-mode.rpm"
+cp "$work/unsigned.deb" "$work/private-mode.deb"
+if LINUX_SIGNING_PRIVATE_KEY="$secret" LINUX_SIGNING_PRIVATE_KEY_PASSPHRASE=fixture \
+    bash linux/packages.sh sign "$work/private-mode.deb" "$work/private-mode.rpm" "$key" \
+    > "$work/private-mode.log" 2>&1; then
+    echo "Unexpectedly accepted a root-only RPM update key" >&2
+    exit 1
+fi
+grep -Fq 'Unexpected Wizard RPM permissions' "$work/private-mode.log"
 # The update helper must reject a different app even with a valid signature.
 bundle_rpm "$key" --config '{"productName":"Other App"}'
 cp "$release"/bundle/rpm/Other*.rpm "$work/unrelated.rpm"
