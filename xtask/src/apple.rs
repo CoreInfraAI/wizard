@@ -1,17 +1,19 @@
 use crate::utils::{require_success, required_env};
 use anyhow::{Context as _, Result, bail};
+use core::time::Duration;
 use serde_json::Value;
 use std::{
     env,
     io::Write as _,
     path::Path,
     process::{Command, Stdio},
+    time::Instant,
 };
 use tempfile::NamedTempFile;
 
-/// How long `release-notarize` polls Apple, leaving room within the job timeout
-/// for setup, verification, and upload.
-const NOTARIZATION_WAIT: &str = "165m";
+/// How long `release-notarize` polls Apple for all of its submissions together, leaving
+/// room within the job timeout for setup, verification, and upload.
+pub(crate) const NOTARIZATION_WAIT: Duration = Duration::from_mins(165);
 
 /// Apple Developer ID certificate used to sign macOS bundles.
 pub(crate) struct Signing {
@@ -116,14 +118,19 @@ impl Notary {
         Ok(id.to_owned())
     }
 
-    /// Waits for a submission and fails unless Apple accepted it.
-    pub(crate) fn wait(&self, id: &str) -> Result<()> {
-        // notarytool does not document how `wait` reports its timeout, so ask for the
-        // status separately.
-        drop(
-            self.notarytool(&["wait", id, "--timeout", NOTARIZATION_WAIT])
-                .status(),
-        );
+    /// Waits for a submission until `deadline` and fails unless Apple accepted it.
+    pub(crate) fn wait(&self, id: &str, deadline: Instant) -> Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+        // After the deadline only the status is checked: the submission may have finished
+        // while an earlier one was waited for.
+        if remaining > 0 {
+            // notarytool does not document how `wait` reports its timeout, so ask for the
+            // status separately.
+            drop(
+                self.notarytool(&["wait", id, "--timeout", &format!("{remaining}s")])
+                    .status(),
+            );
+        }
         let info = self.json(&["info", id], None)?;
         match info["status"].as_str() {
             Some("Accepted") => Ok(()),
