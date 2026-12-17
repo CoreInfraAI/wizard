@@ -76,10 +76,10 @@ pub struct UpdateGuard {
     restore_service: bool,
 }
 
-/// RPM replaces the binary in place and the upgrade script leaves the user
-/// service alone. Keep it serving traffic until the new GUI checks its version.
+/// Both dpkg and RPM replace the binary in place. The package's removal
+/// script skips upgrades, so the proxy can serve until the new GUI starts.
 #[cfg(target_os = "linux")]
-pub async fn guard_rpm_update() -> UpdateGuard {
+pub async fn guard_package_update() -> UpdateGuard {
     UpdateGuard {
         _lock: SYNC_LOCK.lock().await,
         restore_service: false,
@@ -376,6 +376,19 @@ mod update_tests {
 
     #[tokio::test]
     async fn update_guard_serializes_preparation_installation_and_recovery() {
+        #[cfg(target_os = "linux")]
+        {
+            let guard = super::guard_package_update().await;
+            assert!(SYNC_LOCK.try_lock().is_err());
+            guard
+                .restore_with(async {
+                    panic!("a cancelled package update must leave the proxy alone")
+                })
+                .await
+                .expect("proxy kept running");
+            assert!(SYNC_LOCK.try_lock().is_ok());
+        }
+
         // Fake removal: no registration, process, or user settings are touched.
         let guard = prepare_update_with(
             async {

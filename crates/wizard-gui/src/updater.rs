@@ -7,6 +7,8 @@ use serde::Serialize;
 use std::time::Instant;
 use tauri::Manager as _;
 use tauri::http::{HeaderValue, header::COOKIE};
+#[cfg(target_os = "linux")]
+use tauri::utils::config::BundleType;
 use tauri_plugin_updater::{Update, UpdaterExt as _};
 use wizard_core::hub::{HUB_ORIGIN, Url};
 
@@ -41,7 +43,7 @@ mod automatic;
 #[cfg(feature = "updater-e2e")]
 pub(crate) mod fixture;
 #[cfg(target_os = "linux")]
-mod rpm;
+mod linux;
 
 #[derive(Default)]
 pub(crate) struct ActivityGate(Arc<tokio::sync::RwLock<()>>);
@@ -111,13 +113,20 @@ impl automatic::Backend for NativeBackend {
         #[cfg(feature = "updater-e2e")]
         let manage_proxy = manage_proxy && !self.isolated_fixture;
         #[cfg(target_os = "linux")]
-        if tauri::utils::platform::bundle_type() == Some(tauri::utils::config::BundleType::Rpm) {
+        if let Some(bundle @ (BundleType::Deb | BundleType::Rpm)) =
+            tauri::utils::platform::bundle_type()
+        {
             let proxy = if manage_proxy {
-                Some(wizard_proxy_daemon::guard_rpm_update().await)
+                Some(wizard_proxy_daemon::guard_package_update().await)
             } else {
                 None
             };
-            if !rpm::install(&download.bytes).await? {
+            let installed = if bundle == BundleType::Deb {
+                linux::install_deb(&download.bytes).await?
+            } else {
+                linux::install_rpm(&download.bytes).await?
+            };
+            if !installed {
                 return Ok(None);
             }
             return Ok(Some(InstalledUpdate {

@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes libwebkit2gtk-4.1-dev xvfb dbus-x11 polkitd pkexec
           # Only the ephemeral runner user can invoke dpkg without a password.
-          # The test still goes through Tauri's real pkexec/dpkg installation path.
+          # The test still goes through Wizard's real pkexec/dpkg installation path.
           sudo tee /etc/polkit-1/rules.d/49-wizard-updater-fixture.rules >/dev/null <<EOF
           polkit.addRule(function(action, subject) {
             if (subject.user === "$(id -un)" &&

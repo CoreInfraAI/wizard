@@ -154,6 +154,7 @@ rpmkeys --dbpath "$work/rpmdb" --import "$key"
 rpm --dbpath "$work/rpmdb" -qp --qf '%{NAME}\n' "$rpm" | grep -Fx coreinfra-wizard
 rpm --dbpath "$work/rpmdb" -qp --obsoletes "$rpm" | grep -Fx core-infra-wizard
 test "$(dpkg-deb -f "$deb" Package)" = coreinfra-wizard
+test "$(dpkg-deb -f "$deb" Recommends)" = pkexec
 for field in Conflicts Replaces Provides; do
     test "$(dpkg-deb -f "$deb" "$field")" = core-infra-wizard
 done

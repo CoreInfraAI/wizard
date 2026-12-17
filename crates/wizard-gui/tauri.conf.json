@@ -61,6 +61,7 @@
     "linux": {
       "deb": {
         "desktopTemplate": "linux/wizard.desktop",
+        "recommends": ["pkexec"],
         "conflicts": ["core-infra-wizard"],
         "replaces": ["core-infra-wizard"],
         "provides": ["core-infra-wizard"],
