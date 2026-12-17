@@ -15,6 +15,12 @@ use std::sync::{Mutex, Once};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 const OR_MODEL: &str = "example/cinema";
+const GEMINI: &str = "google/gemini-omni-1.2-flash";
+const SEEDANCE: &str = "bytedance/seedance-2.5";
+const WAN: &str = "alibaba/wan-3.0-prime";
+const GROK: &str = "x-ai/grok-imagine-video-1.5-lite";
+const SOURCE_URL: &str = "https://storage.example/first.mp4?sig=private";
+const OTHER_OUTPUT: &str = "https://storage.example/second.mp4?sig=a%2Bb";
 const FAL_MODEL: &str = "example/flux/image-to-video";
 /// A fal-backed model as Hub lists it: the `OpenRouter` route first, then its fal endpoints.
 const ROUTED_MODEL: &str = "example/flux-max";
@@ -66,9 +72,13 @@ struct RunningServer {
 
 fn catalog() -> Value {
     json!({"providers":{"test":{"models":{
-        OR_MODEL:{"category":"videos","display_name":"Cinema","endpoints":[OPENROUTER],"prices":{"video_seconds":2_500_000},"lowest_prices":{"video_seconds":1_000_000}},
-        FAL_MODEL:{"category":"videos","endpoints":[FAL],"prices":{"video_seconds":12_000_000}},
-        ROUTED_MODEL:{"category":"videos","endpoints":[OPENROUTER,"/fal/api/example/flux-max/text-to-video","/fal/api/example/flux-max/image-to-video"],"prices":{"video_seconds":12_000_000}},
+        OR_MODEL:{"category":"videos","display_name":"Cinema","video_reference":"future_format","endpoints":[OPENROUTER],"prices":{"video_seconds":2_500_000},"lowest_prices":{"video_seconds":1_000_000}},
+        GEMINI:{"category":"videos","endpoints":[OPENROUTER],"video_reference":"https_or_mp4"},
+        SEEDANCE:{"category":"videos","endpoints":[OPENROUTER],"video_reference":"https_only"},
+        WAN:{"category":"videos","endpoints":[OPENROUTER]},
+        GROK:{"category":"videos","endpoints":[OPENROUTER]},
+        FAL_MODEL:{"category":"videos","endpoints":[FAL],"video_reference":"https_only","prices":{"video_seconds":12_000_000}},
+        ROUTED_MODEL:{"category":"videos","endpoints":[OPENROUTER,"/fal/api/example/flux-max/text-to-video","/fal/api/example/flux-max/image-to-video"],"video_reference":"unsupported","prices":{"video_seconds":12_000_000}},
         "ignored":{"category":"text","endpoints":["/text"],"prices":{}},
         TTS_MODEL:{"category":"speech","display_name":"Voice","endpoints":[audio::SPEECH],"prices":{"input_characters":5000},"lowest_prices":{"input_characters":2500}},
         STT_MODEL:{"category":"speech_recognition","display_name":"Scribe","endpoints":[audio::TRANSCRIPTIONS],"prices":{"audio_seconds":10_000}},
@@ -159,6 +169,7 @@ impl Fixture {
         let dir = tempfile::tempdir()?;
         let mut hub = MediaHub::new()?;
         hub.origin = Url::parse(&origin)?;
+        hub.openrouter_media = vec![hub.origin.join("/api/v1/videos/media/")?];
         hub.output_dir = Some(dir.path().join("downloads"));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&requests);
@@ -212,6 +223,33 @@ impl Fixture {
                                     .body(Full::new(Bytes::from(bytes)))
                                     .expect("image response"));
                             }
+                            if let Some(token) = path.strip_prefix("/api/v1/videos/media/") {
+                                assert!(auth.is_none());
+                                let link = match token {
+                                    "first" => SOURCE_URL,
+                                    "second" => OTHER_OUTPUT,
+                                    "invalid" => "http://example.com/clip?sig=secret",
+                                    "no-location" => {
+                                        return Ok(HttpResponse::builder()
+                                            .status(302)
+                                            .body(Full::new(Bytes::new()))
+                                            .expect("missing location"));
+                                    }
+                                    _ => {
+                                        return Ok(HttpResponse::builder()
+                                            .status(403)
+                                            .body(Full::new(Bytes::new()))
+                                            .expect("blocked"));
+                                    }
+                                };
+                                return Ok(HttpResponse::builder()
+                                    .status(302)
+                                    .header("location", link)
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("redirect"));
+                            }
+                            let media =
+                                |token: &str| format!("{origin}/api/v1/videos/media/{token}");
                             let answer = if path == "/hub/api/prices" && auth.is_none() {
                                 catalog()
                             } else if path == format!("{}/models", audio::SPEECH) && auth.is_none()
@@ -223,6 +261,14 @@ impl Fixture {
                                 && auth.is_none()
                             {
                                 speech_model(id)
+                            } else if authorized && path.ends_with("/unavailable/content?index=0") {
+                                code = 503;
+                                json!({"error":KEY})
+                            } else if authorized && path.ends_with("/content?index=0") {
+                                let width = if path.contains("/small/") { 848 } else { 854 };
+                                return Ok(HttpResponse::new(Full::new(Bytes::from(mp4_header(
+                                    width, 480,
+                                )))));
                             } else if path.ends_with("/content?t=fixture") && auth.is_none()
                                 || path.ends_with("/content?index=1")
                                     && auth.as_deref() == Some("Bearer fixture-upstream-secret")
@@ -260,7 +306,31 @@ impl Fixture {
                             {
                                 json!({"request_id":"f-1","status":"IN_QUEUE","status_url":"https://untrusted.invalid/status"})
                             } else if path == format!("{OPENROUTER}/job-1") {
-                                json!({"status":if polls==0 {"in_progress"} else {"completed"},"usage":{"cost_rub":6.5}})
+                                json!({"id":"job-1","status":if polls==0 {"in_progress"} else {"completed"},"usage":{"cost_rub":6.5},"urls":[media("first"),media("second")],"expires_at":4_102_444_800_i64})
+                            } else if path == format!("{OPENROUTER}/expired") {
+                                json!({"id":"expired","status":"completed","urls":[media("first")],"expires_at":1})
+                            } else if path == format!("{OPENROUTER}/small") {
+                                json!({"id":"small","status":"completed","urls":[media("first")]})
+                            } else if path == format!("{OPENROUTER}/unsigned") {
+                                json!({"id":"unsigned","status":"completed","unsigned_urls":[SIGNED_URL]})
+                            } else if path == format!("{OPENROUTER}/denied") {
+                                json!({"id":"denied","status":"completed","urls":[media("denied")]})
+                            } else if path == format!("{OPENROUTER}/bad-redirect") {
+                                json!({"id":"bad-redirect","status":"completed","urls":[media("invalid")]})
+                            } else if path == format!("{OPENROUTER}/no-location") {
+                                json!({"id":"no-location","status":"completed","urls":[media("no-location")]})
+                            } else if path == format!("{OPENROUTER}/unavailable") {
+                                json!({"id":"unavailable","status":"completed","urls":[media("first")]})
+                            } else if path == format!("{OPENROUTER}/missing-id") {
+                                json!({"status":"completed","urls":[media("first")]})
+                            } else if path == format!("{OPENROUTER}/wrong-id") {
+                                json!({"id":"other","status":"completed","urls":[media("first")]})
+                            } else if path == format!("{OPENROUTER}/mixed-case") {
+                                json!({"id":"mixed-case","status":"Completed","urls":[media("first")]})
+                            } else if path == format!("{OPENROUTER}/foreign") {
+                                json!({"id":"foreign","status":"completed","urls":[SIGNED_URL]})
+                            } else if path == format!("{OPENROUTER}/blocked") {
+                                json!({"id":"blocked","status":"failed","error":format!("content_blocked: Video generation with uploaded video or audio is unavailable in your region. {KEY} {SIGNED_URL}")})
                             } else if path.ends_with("/f-1/status")
                                 || path.ends_with("/bad-link/status")
                             {
@@ -433,7 +503,7 @@ async fn both_providers_fields_and_resume_across_restart() -> Result<()> {
     let models = catalog["structuredContent"]["models"]
         .as_array()
         .context("models")?;
-    assert_eq!(models.len(), 3);
+    assert_eq!(models.len(), 7);
     let routed = models.iter().find(|m| m["id"] == ROUTED_MODEL);
     assert_eq!(routed.context("routed")?["provider"], "openrouter");
     let model = models
@@ -757,7 +827,7 @@ async fn installation_and_catalog_work_without_hub_credentials() -> Result<()> {
             .as_array()
             .context("models")?
             .len(),
-        3
+        7
     );
     let missing = fixture
         .call(
@@ -1076,7 +1146,14 @@ async fn speech_catalog_joins_prices_and_details_validate_the_model() -> Result<
         ]
     );
     let tools = tools["result"]["tools"].as_array().context("tools")?;
-    for field in ["image_path", "image_url", "video_path", "video_url"] {
+    for field in [
+        "image_path",
+        "image_url",
+        "video_path",
+        "video_url",
+        "video_job",
+        "video_index",
+    ] {
         assert!(tools[1]["inputSchema"]["properties"][field].is_object());
     }
     assert!(tools[6]["inputSchema"]["properties"]["audio_url"].is_object());
@@ -1546,6 +1623,366 @@ async fn video_create_forwards_urls_to_both_providers_without_fetching_them() ->
     Ok(())
 }
 
+pub(super) fn mp4_header(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = MP4.to_vec();
+    let stsd = bytes
+        .windows(4)
+        .position(|v| v == b"stsd")
+        .expect("MP4 sample description");
+    bytes[stsd + 44..stsd + 46].copy_from_slice(&width.to_be_bytes());
+    bytes[stsd + 46..stsd + 48].copy_from_slice(&height.to_be_bytes());
+    bytes
+}
+
+#[tokio::test]
+async fn seedance_rejects_small_grok_output_before_resolving_or_submitting() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let job = json!({"provider":"openrouter","model":GROK,"id":"small","key_id":fingerprint(KEY)});
+    let error = fixture
+        .rejection(
+            &server,
+            "video_create",
+            json!({
+                "model":SEEDANCE, "video_job":job, "fields":{"duration":4}
+            }),
+        )
+        .await?;
+    assert!(
+        error.contains("848×480")
+            && error.contains("407696")
+            && error.contains("No job was submitted."),
+        "{error}"
+    );
+    let requests = fixture.requests.lock().expect("requests");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method == "GET" && !r.path.contains("/videos/media/"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_job_reuses_the_selected_signed_output_privately_across_models() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let created = fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":GROK,"prompt":"dance"}),
+        )
+        .await?;
+    let job = &created["structuredContent"]["job"];
+    let pending = fixture
+        .rejection(
+            &server,
+            "video_create",
+            json!({"model":SEEDANCE,"video_job":job}),
+        )
+        .await?;
+    assert!(pending.contains("completed"));
+    let finished = fixture
+        .call(&server, "video_result", json!({"job":job,"download":false}))
+        .await?;
+    assert_eq!(finished["structuredContent"]["has_reference_link"], true);
+    assert!(!finished.to_string().contains("/videos/media/"));
+
+    for (model, index) in [(SEEDANCE, None), (WAN, Some(1))] {
+        let response = fixture
+            .call(
+                &server,
+                "video_create",
+                json!({
+                    "model":model, "prompt":"restyle", "video_job":job, "video_index":index,
+                    "fields":{"duration":4}
+                }),
+            )
+            .await?;
+        assert_eq!(response["structuredContent"]["job"]["model"], model);
+        assert!(!response.to_string().contains("/videos/media/"));
+        assert!(!response.to_string().contains("sig="));
+    }
+    let submitted = posts(&fixture, OPENROUTER);
+    assert_eq!(submitted.len(), 3);
+    for (request, (model, url)) in submitted[1..]
+        .iter()
+        .zip([(SEEDANCE, SOURCE_URL), (WAN, OTHER_OUTPUT)])
+    {
+        assert_eq!(
+            request,
+            &json!({"model":model,"prompt":"restyle","duration":4,
+            "input_references":[{"type":"video_url","video_url":{"url":url}}]})
+        );
+    }
+    assert!(!fixture.hub.output_dir().context("output_dir")?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_result_and_reuse_agree_on_completion_and_job_identity() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    for (id, usable) in [
+        ("missing-id", false),
+        ("wrong-id", false),
+        ("mixed-case", true),
+    ] {
+        let job = json!({"provider":"openrouter","model":GROK,"id":id,"key_id":fingerprint(KEY)});
+        let result = fixture
+            .call(&server, "video_result", json!({"job":job,"download":false}))
+            .await?;
+        assert_eq!(
+            result["structuredContent"]["has_reference_link"], usable,
+            "{id}"
+        );
+        let args = json!({"model":WAN,"prompt":"restyle","video_job":job});
+        if usable {
+            let result = fixture.call(&server, "video_create", args).await?;
+            assert_eq!(result["structuredContent"]["job"]["model"], WAN);
+        } else {
+            let message = fixture.rejection(&server, "video_create", args).await?;
+            assert!(message.contains("job ID"), "{message}");
+            assert!(posts(&fixture, OPENROUTER).is_empty());
+        }
+    }
+    assert_eq!(posts(&fixture, OPENROUTER).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_job_probe_failures_are_distinct_from_submission_failures() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    for (id, detail) in [
+        ("bad-redirect", "OpenRouter"),
+        ("no-location", "OpenRouter"),
+        ("unavailable", "503"),
+        ("denied", "403"),
+        ("missing-job", "404"),
+    ] {
+        let job = json!({"provider":"openrouter","model":GROK,"id":id,"key_id":fingerprint(KEY)});
+        let message = fixture
+            .rejection(
+                &server,
+                "video_create",
+                json!({"model":SEEDANCE,"video_job":job}),
+            )
+            .await?;
+        assert!(
+            message.contains("No job was submitted.")
+                && message.contains("video_job")
+                && message.contains(detail),
+            "{id}: {message}"
+        );
+        assert!(!message.contains("video_url must") && !message.contains("/videos/media/"));
+    }
+    assert!(posts(&fixture, OPENROUTER).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_input_conflicts_precede_model_checks_and_video_job_lookups() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let job = json!({"provider":"openrouter","model":GROK,"id":"job-1","key_id":fingerprint(KEY)});
+    for args in [
+        json!({"model":SEEDANCE,"video_job":job,"image_path":"frame.png"}),
+        json!({"model":SEEDANCE,"video_job":job,"video_path":"clip.mp4"}),
+        json!({"model":SEEDANCE,"video_job":job,"video_url":SIGNED_URL}),
+        json!({"model":GEMINI,"video_path":"clip.mp4","image_path":"frame.png"}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","video_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"image_path":"frame.png","image_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_url":SIGNED_URL}),
+        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_path":"frame.png"}),
+        json!({"model":OR_MODEL,"video_path":"clip.mp4","image_url":SIGNED_URL}),
+        json!({"model":SEEDANCE,"video_job":job,"image_url":SIGNED_URL}),
+    ] {
+        let error = fixture.rejection(&server, "video_create", args).await?;
+        assert!(error.contains("Use at most one of"), "{error}");
+    }
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|request| request.path == "/hub/api/prices")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_references_reject_unusable_sources_before_submission() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let job = json!({"provider":"openrouter","model":GROK,"id":"job-1","key_id":fingerprint(KEY)});
+    let catalog = fixture.call(&server, "video_models", json!({})).await?;
+    let models = catalog["structuredContent"]["models"]
+        .as_array()
+        .context("models")?;
+    for (id, support) in [
+        (SEEDANCE, "https_only"),
+        (WAN, "https_only"),
+        (GEMINI, "https_or_mp4"),
+        (GROK, "unsupported"),
+        (FAL_MODEL, "unsupported"),
+        (ROUTED_MODEL, "unsupported"),
+        (OR_MODEL, "unknown"),
+    ] {
+        assert_eq!(
+            models.iter().find(|m| m["id"] == id).context("model")?["video_reference"],
+            support
+        );
+    }
+    for model in [SEEDANCE, WAN] {
+        let message = fixture
+            .rejection(
+                &server,
+                "video_create",
+                json!({"model":model,"video_path":"clip.mp4"}),
+            )
+            .await?;
+        assert!(message.contains("video_job") && message.contains("HTTPS video_url"));
+    }
+    for args in [
+        json!({"model":SEEDANCE,"video_url":"http://example.com/clip.mp4?sig=secret"}),
+        json!({"model":GEMINI,"video_url":SIGNED_URL}),
+        json!({"model":GROK,"video_job":job}),
+        json!({"model":ROUTED_MODEL,"video_url":SIGNED_URL}),
+        json!({"model":FAL_MODEL,"video_job":job}),
+        json!({"model":SEEDANCE,"video_job":job,"fields":{"task":"edit"}}),
+        json!({"model":SEEDANCE,"video_job":job,"fields":{"frame_images":[]}}),
+        json!({"model":SEEDANCE,"video_job":job,"fields":{"previous_job_id":"a"}}),
+        json!({"model":SEEDANCE,"video_job":job,"fields":{"input_references":[]}}),
+        json!({"model":SEEDANCE,"video_index":1,"prompt":"restyle"}),
+        json!({"model":SEEDANCE,"fields":{"video_job":job}}),
+    ] {
+        fixture.rejection(&server, "video_create", args).await?;
+    }
+    for (field, value) in [
+        ("key_id", "other"),
+        ("provider", "fal"),
+        ("id", "../untrusted"),
+    ] {
+        let mut bad = job.clone();
+        bad[field] = json!(value);
+        fixture
+            .rejection(
+                &server,
+                "video_create",
+                json!({"model":SEEDANCE,"video_job":bad}),
+            )
+            .await?;
+    }
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .all(|request| request.path == "/hub/api/prices")
+    );
+    for id in ["expired", "unsigned", "blocked", "foreign"] {
+        let mut bad = job.clone();
+        bad["id"] = json!(id);
+        fixture
+            .rejection(
+                &server,
+                "video_create",
+                json!({"model":SEEDANCE,"video_job":bad}),
+            )
+            .await?;
+    }
+    fixture
+        .call(&server, "video_result", json!({"job":job,"download":false}))
+        .await?;
+    fixture
+        .rejection(
+            &server,
+            "video_create",
+            json!({"model":SEEDANCE,"video_job":job,"video_index":2}),
+        )
+        .await?;
+    assert!(posts(&fixture, OPENROUTER).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn video_provider_fields_follow_the_same_reference_rules() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let refs =
+        |url: &str| json!({"input_references":[{"type":"video_url","video_url":{"url":url}}]});
+    let inline = refs(&format!("data:video/mp4;base64,{}", STANDARD.encode(MP4)));
+    let remote = refs(SIGNED_URL);
+    for args in [
+        json!({"model":SEEDANCE,"fields":inline}),
+        json!({"model":WAN,"fields_json":inline.to_string()}),
+        json!({"model":GROK,"fields":remote}),
+        json!({"model":GEMINI,"fields":remote}),
+        json!({"model":SEEDANCE,"fields":refs("http://example.com/a.mp4?sig=secret")}),
+        json!({"model":SEEDANCE,"image_url":SIGNED_URL,"fields":remote}),
+        json!({"model":SEEDANCE,"fields":{"input_references":[{"type":"video_url","video_url":SIGNED_URL}]}}),
+        json!({"model":SEEDANCE,"fields":{"input_references":[{"video_url":{"url":SIGNED_URL}}]}}),
+        json!({"model":SEEDANCE,"fields":{"input_references":[{"type":"image_url","video_url":{"url":SIGNED_URL}}]}}),
+    ] {
+        fixture.rejection(&server, "video_create", args).await?;
+    }
+    for url in [
+        "https://localhost./private?sig=secret",
+        "https://127.1/a.mp4",
+        "https://10.1.2.3/a.mp4",
+        "https://[::1]/a.mp4",
+        "https://[::ffff:192.168.1.1]/a.mp4",
+    ] {
+        fixture
+            .rejection(
+                &server,
+                "video_create",
+                json!({"model":SEEDANCE,"video_url":url}),
+            )
+            .await?;
+    }
+    assert!(posts(&fixture, OPENROUTER).is_empty());
+    let mut edit = inline;
+    edit["duration"] = json!(6);
+    for (model, fields) in [(SEEDANCE, remote), (GEMINI, edit)] {
+        fixture
+            .call(
+                &server,
+                "video_create",
+                json!({"model":model,"fields_json":fields.to_string()}),
+            )
+            .await?;
+        let mut expected = fields;
+        expected["model"] = json!(model);
+        assert_eq!(posts(&fixture, OPENROUTER).last(), Some(&expected));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_video_explains_region_without_echoing_provider_text() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let job =
+        json!({"provider":"openrouter","model":GEMINI,"id":"blocked","key_id":fingerprint(KEY)});
+    let result = fixture
+        .call(&server, "video_result", json!({"job":job}))
+        .await?;
+    assert_eq!(result["structuredContent"]["status"], "failed");
+    assert!(
+        result["structuredContent"]["error"]
+            .as_str()
+            .context("error")?
+            .contains("region")
+    );
+    assert!(!result.to_string().contains("sig="));
+    Ok(())
+}
+
 #[tokio::test]
 async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()> {
     let fixture = Fixture::new().await?;
@@ -1558,10 +1995,10 @@ async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()
     let m4v = b"\0\0\0\x20ftypM4V \0\0\0\0M4V M4A mp42isom";
     std::fs::write(downloads.join("apple.m4v"), m4v)?;
     for args in [
-        json!({"model":OR_MODEL,"prompt":"restyle","video_path":"clip.mp4",
+        json!({"model":GEMINI,"prompt":"restyle","video_path":"clip.mp4",
             "fields_json":r#"{"task":"edit","duration":5}"#}),
-        json!({"model":OR_MODEL,"video_path":path}),
-        json!({"model":OR_MODEL,"video_path":"apple.m4v"}),
+        json!({"model":GEMINI,"video_path":path,"fields":{"duration":6}}),
+        json!({"model":GEMINI,"video_path":"apple.m4v","fields":{"task":"generate"}}),
     ] {
         let result = fixture.call(&server, "video_create", args).await?;
         assert_eq!(result["structuredContent"]["job"]["id"], "job-1");
@@ -1574,9 +2011,9 @@ async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()
     assert_eq!(
         posts(&fixture, OPENROUTER),
         [
-            json!({"model":OR_MODEL,"prompt":"restyle","task":"edit","duration":5,"input_references":refs(MP4)}),
-            json!({"model":OR_MODEL,"input_references":refs(MP4)}),
-            json!({"model":OR_MODEL,"input_references":refs(m4v)}),
+            json!({"model":GEMINI,"prompt":"restyle","task":"edit","duration":5,"input_references":refs(MP4)}),
+            json!({"model":GEMINI,"duration":6,"input_references":refs(MP4)}),
+            json!({"model":GEMINI,"task":"generate","input_references":refs(m4v)}),
         ]
     );
     Ok(())
@@ -1606,24 +2043,18 @@ async fn video_create_rejects_invalid_files_and_conflicts_before_billing() -> Re
     drop(large);
 
     for args in [
-        json!({"model":OR_MODEL,"video_path":outside}),
-        json!({"model":OR_MODEL,"video_path":"../outside.mp4"}),
+        json!({"model":GEMINI,"video_path":outside,"fields":{"duration":5}}),
+        json!({"model":GEMINI,"video_path":"../outside.mp4","fields":{"duration":5}}),
         #[cfg(unix)]
-        json!({"model":OR_MODEL,"video_path":"link.mp4"}),
-        json!({"model":OR_MODEL,"video_path":"fake.mp4"}),
-        json!({"model":OR_MODEL,"video_path":"short.mp4"}),
-        json!({"model":OR_MODEL,"video_path":"audio.mp4"}),
-        json!({"model":OR_MODEL,"video_path":"large.mp4"}),
-        json!({"model":OR_MODEL,"video_path":"clip.mp4","image_path":"frame.png"}),
+        json!({"model":GEMINI,"video_path":"link.mp4","fields":{"duration":5}}),
+        json!({"model":GEMINI,"video_path":"fake.mp4","fields":{"duration":5}}),
+        json!({"model":GEMINI,"video_path":"short.mp4","fields":{"duration":5}}),
+        json!({"model":GEMINI,"video_path":"audio.mp4","fields":{"duration":5}}),
+        json!({"model":GEMINI,"video_path":"large.mp4","fields":{"duration":5}}),
         json!({"model":OR_MODEL,"video_path":"clip.mp4","fields":{"input_references":[]}}),
         json!({"model":OR_MODEL,"fields_json":r#"{"video_path":"clip.mp4"}"#}),
         json!({"model":FAL_MODEL,"video_path":"clip.mp4"}),
         json!({"model":FAL_MODEL,"video_url":SIGNED_URL}),
-        json!({"model":OR_MODEL,"video_path":"clip.mp4","video_url":SIGNED_URL}),
-        json!({"model":OR_MODEL,"image_path":"frame.png","image_url":SIGNED_URL}),
-        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_url":SIGNED_URL}),
-        json!({"model":OR_MODEL,"video_url":SIGNED_URL,"image_path":"frame.png"}),
-        json!({"model":OR_MODEL,"video_path":"clip.mp4","image_url":SIGNED_URL}),
         json!({"model":OR_MODEL,"video_url":SIGNED_URL,"fields":{"input_references":[]}}),
         json!({"model":OR_MODEL,"fields":{"video_url":SIGNED_URL}}),
         json!({"model":OR_MODEL,"fields":{"image_url":SIGNED_URL}}),
@@ -1684,7 +2115,7 @@ async fn local_path_arguments_refuse_links_and_keep_drive_paths() -> Result<()> 
             ),
             (
                 "video_create",
-                json!({"model":OR_MODEL,"video_path":path}),
+                json!({"model":GEMINI,"video_path":path,"fields":{"duration":5}}),
                 "video_url",
             ),
             (
@@ -1750,7 +2181,7 @@ async fn local_path_arguments_refuse_links_and_keep_drive_paths() -> Result<()> 
         .call(
             &server,
             "video_create",
-            json!({"model":OR_MODEL,"video_path":inside}),
+            json!({"model":GEMINI,"video_path":inside,"fields":{"duration":5}}),
         )
         .await?;
     assert_eq!(result["structuredContent"]["job"]["id"], "job-1");

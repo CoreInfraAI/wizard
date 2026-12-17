@@ -18,7 +18,7 @@ Upgrading from Wizard 1.0.10: existing `coreinfra_video` registrations, skills a
 
 Each paid request uses the calling agent’s active CoreInfra key, cached in memory on startup and after applying settings. Media tools do not issue keys or use the selected Wizard account. Wizard keeps no job table or MCP session. All files are written to **Downloads/CoreInfra Media**; callers cannot choose the path. Repeating a paid submission after a network timeout can incur another charge, so the tools never retry it automatically.
 
-For remote inputs, use a direct HTTP or HTTPS URL without an embedded username or password. Wizard and Hub forward the URL unchanged, including signed query parameters. The provider downloads the media and determines which formats and sizes it accepts. Keep signed links private and valid until the provider has fetched the input.
+For remote inputs, use a direct HTTPS URL without an embedded username or password. Some providers also accept HTTP. OpenRouter video references require HTTPS. Wizard and Hub forward the URL unchanged, including signed query parameters. The provider downloads the media and determines which formats and sizes it accepts. Keep signed links private and valid until the provider has fetched the input.
 
 ### Video
 
@@ -26,15 +26,39 @@ For remote inputs, use a direct HTTP or HTTPS URL without an embedded username o
 
 - For image-to-video, pass a first-frame URL in `image_url` or a local PNG, JPEG, WebP or GIF in `image_path`. Wizard sets `frame_images` for OpenRouter or `image_url` for fal.
 - For a first and a last frame, follow the `provider` that `video_models` returns for the model. With `openrouter`, pass both in `fields.frame_images` with `frame_type` `first_frame` and `last_frame` and omit `image_path` and `image_url`. With `fal`, pass the last frame in `fields.end_image_url`. Wizard rejects `fields.end_image_url` for an `openrouter` model because Hub would drop the last frame and still bill the job.
-- For an OpenRouter model that supports video references, use `video_url` or pass a local MP4 in `video_path`. Wizard sets `input_references[0].video_url.url` to the URL or to a `data:video/mp4;base64,…` URI for the local file. Omit `fields.input_references`. Pass any model-specific edit options in `fields`.
+
+#### Using a video as a reference
+
+Check the target model’s `video_reference` in `video_models`. Wizard reads this field from Hub’s public `/hub/api/prices` catalog. With older Hub versions that omit it, Wizard uses a snapshot of the [OpenRouter video catalog](https://openrouter.ai/api/v1/videos/models) for known models.
+
+| `video_reference` | Inputs for `video_create` |
+| --- | --- |
+| `https_only` | `video_job` or a direct public HTTPS `video_url`. Seedance and Wan use the clip to guide a new generation. Omit `fields.task`. |
+| `https_or_mp4` | Either of the above or a local MP4 in `video_path`. Gemini Omni edits a single video by default. Pass `fields.duration` in seconds to edit or extend, or set `fields.task` to `generate` for guidance. Video input may be restricted by region. |
+| `unsupported` | Choose a model that accepts video input. |
+| `unknown` | Check the model’s documentation for video input support before submitting. |
+
+To reuse an OpenRouter output, call `video_result` with the original `job` and `download: false`. When `has_reference_link` is true, the status includes an unexpired link. Access is checked during `video_create` before submission. Copy the complete `job` into `video_job` on the next request. You can change models. Use the same Hub key and set `video_index` to the desired zero-based output (default 0).
 
 ```json
 {
-  "model": "<model ID from video_models>",
-  "prompt": "Change the lighting to dusk",
-  "video_url": "https://example.com/clip.mp4"
+  "model": "bytedance/seedance-2.5",
+  "prompt": "Keep the camera movement and change the lighting to dusk",
+  "video_job": {
+    "provider": "openrouter",
+    "model": "x-ai/grok-imagine-video-1.5-lite",
+    "id": "<original job id>",
+    "key_id": "<original key fingerprint>"
+  },
+  "fields": { "duration": 4 }
 }
 ```
+
+The job’s signed link expires. Wizard checks the job again and requests the storage redirect from OpenRouter without the Hub key. Only the provider receives the direct link through Hub. Wizard keeps signed links out of the OpenRouter tool result. If the link is missing, expired or inaccessible, supply a fresh public HTTPS `video_url`. Wizard does not publish local files to obtain URLs. [OpenRouter accepts inline MP4s only on Gemini Omni](https://openrouter.ai/docs/api_reference/videos#reference-urls).
+
+Seedance 2.0 and 2.5 need at least 407,696 pixels per input frame. An 848×480 clip falls below the limit, while 854×480 meets it. For `video_job`, Wizard checks the frame dimensions if the first 256 KiB of the authenticated Hub download contain an AVC or HEVC sample description. The provider checks other inputs, including `video_url`, which Wizard never downloads. See the [Seedance video input requirements](https://docs.byteplus.com/en/docs/modelark/create-video-generation-task-api).
+
+With any of the three named video inputs, Wizard sets `input_references[0].video_url.url`. Omit `fields.input_references`, `fields.frame_images` and `fields.previous_job_id`.
 
 Save the full returned `job` object and pass it to `video_result` to poll, including after restarting Wizard. The original Hub and key must still be available. A completed download returns a local MP4 in **Downloads/CoreInfra Media**. Use `download: false` to poll without creating a file. fal also returns its signed result URL in this mode. A job records the key fingerprint, provider, model and upstream ID; polling with a different key is rejected. When OpenRouter rejects a request with HTTP 400 or 422, the error names the known parameters that the response mentions, never the response text.
 

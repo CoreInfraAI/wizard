@@ -6,6 +6,7 @@ pub mod background;
 mod images;
 pub mod install;
 pub mod keys;
+mod references;
 pub mod server;
 pub mod stdio;
 
@@ -16,6 +17,7 @@ use core::{
     net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
+use references::VideoReference;
 use reqwest::{Client, RequestBuilder, Response, Url};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,7 @@ struct Model {
     id: String,
     provider: Provider,
     name: Option<String>,
+    video_reference: VideoReference,
     min_rub_per_second: Option<f64>,
     max_rub_per_second: Option<f64>,
 }
@@ -65,15 +68,18 @@ struct Create {
     /// First-frame image in the media folder (Downloads/CoreInfra Media): absolute path or
     /// relative to that folder. PNG, JPEG, WebP or GIF.
     image_path: Option<String>,
-    /// HTTP(S) URL of a first-frame image the provider can fetch. Supply only one of
-    /// `image_path`, `image_url`, `video_path` or `video_url`.
+    /// URL of a first-frame image the provider can fetch. Supply only one first frame or video.
     image_url: Option<String>,
-    /// MP4 reference for an `OpenRouter` model that accepts video input (up to 24 MiB).
-    /// Absolute path inside Downloads/CoreInfra Media or relative to it. Omit `fields.input_references`.
+    /// Local MP4 (up to 24 MiB) for Gemini Omni only. Use an absolute path inside
+    /// Downloads/CoreInfra Media or a path relative to it. For generated clips prefer `video_job`.
     video_path: Option<String>,
-    /// HTTP(S) URL of a video reference for an `OpenRouter` model that accepts video input.
-    /// The provider fetches the video. Omit `fields.input_references`.
+    /// Public HTTPS video URL the provider can fetch. Omit `fields.input_references`.
     video_url: Option<String>,
+    /// Reuse a completed `OpenRouter` video. Copy the original `job` from `video_result`,
+    /// even if the new model differs. Wizard passes its temporary link privately.
+    video_job: Option<Job>,
+    /// Output of `video_job` to use, counting from zero. Defaults to the first output.
+    video_index: Option<u32>,
     /// Extra top-level fields of the provider's JSON body, including model-specific edit options.
     fields: Option<Map<String, Value>>,
     /// Alternative for clients that require fixed object schemas. A JSON object string.
@@ -91,26 +97,87 @@ enum VideoSource {
 }
 
 impl Create {
-    fn into_body(self) -> Result<(String, Option<VideoInput>, Map<String, Value>)> {
+    async fn prepare(
+        self,
+        hub: &MediaHub,
+        model: &Model,
+        key: &MediaKey,
+    ) -> Result<(Option<VideoInput>, Map<String, Value>)> {
         // fal also accepts image_url directly in its request body.
         let mut body = extra_fields(
             self.fields,
             self.fields_json,
-            &["model", "prompt", "image_path", "video_path", "video_url"],
+            &[
+                "model",
+                "prompt",
+                "image_path",
+                "video_path",
+                "video_url",
+                "video_job",
+                "video_index",
+            ],
         )?;
+        if model.provider == Provider::OpenRouter {
+            ensure!(
+                !body.contains_key("image_url"),
+                "Use the image_url argument or fields.frame_images for OpenRouter"
+            );
+            // Hub would drop this fal field and bill a job without the last frame.
+            ensure!(
+                !body.contains_key("end_image_url"),
+                "fields.end_image_url is a fal field, and video_models lists this model with the openrouter provider. Pass both frames in fields.frame_images, one with frame_type first_frame and one with last_frame, and omit image_path and image_url"
+            );
+        }
+        ensure!(
+            self.video_index.is_none() || self.video_job.is_some(),
+            "video_index requires video_job"
+        );
+        let check_reference = || {
+            ensure!(
+                !body.contains_key("input_references"),
+                "Use only one of video_path, video_url, video_job or fields.input_references"
+            );
+            model.check_reference_options(&body)
+        };
         let input = match (
             self.image_path,
             self.image_url,
             self.video_path,
             self.video_url,
+            self.video_job,
         ) {
-            (Some(path), None, None, None) => Some(VideoInput::FirstFrame(VideoSource::Path(path))),
-            (None, Some(url), None, None) => Some(VideoInput::FirstFrame(VideoSource::Url(url))),
-            (None, None, Some(path), None) => Some(VideoInput::Reference(VideoSource::Path(path))),
-            (None, None, None, Some(url)) => Some(VideoInput::Reference(VideoSource::Url(url))),
-            (None, None, None, None) => None,
-            _ => bail!("Use at most one of image_path, image_url, video_path or video_url"),
+            (Some(path), None, None, None, None) => {
+                Some(VideoInput::FirstFrame(VideoSource::Path(path)))
+            }
+            (None, Some(url), None, None, None) => {
+                Some(VideoInput::FirstFrame(VideoSource::Url(url)))
+            }
+            (None, None, Some(path), None, None) => {
+                check_reference()?;
+                model.video_reference.check_local()?;
+                Some(VideoInput::Reference(VideoSource::Path(path)))
+            }
+            (None, None, None, Some(url), None) => {
+                check_reference()?;
+                references::check_video_url(&url)?;
+                Some(VideoInput::Reference(VideoSource::Url(url)))
+            }
+            (None, None, None, None, Some(job)) => {
+                check_reference()?;
+                let url = hub
+                    .reference_url(&job, self.video_index.unwrap_or_default(), key, &model.id)
+                    .await
+                    .context("No job was submitted. Could not prepare video_job")?;
+                Some(VideoInput::Reference(VideoSource::Url(url)))
+            }
+            (None, None, None, None, None) => None,
+            _ => bail!(
+                "Use at most one of image_path, image_url, video_path, video_url or video_job"
+            ),
         };
+        if !matches!(input, Some(VideoInput::Reference(_))) {
+            model.check_reference_fields(&body, input.is_some())?;
+        }
         ensure!(
             self.prompt.as_ref().is_some_and(|p| !p.trim().is_empty())
                 || input.is_some()
@@ -120,7 +187,10 @@ impl Create {
         if let Some(prompt) = self.prompt {
             body.insert("prompt".into(), prompt.into());
         }
-        Ok((self.model, input, body))
+        if model.provider == Provider::OpenRouter {
+            body.insert("model".into(), self.model.into());
+        }
+        Ok((input, body))
     }
 }
 
@@ -171,16 +241,8 @@ impl VideoInput {
                 body.insert(field.into(), value);
             }
             Self::Reference(source) => {
-                ensure!(
-                    provider == Provider::OpenRouter,
-                    "video_path and video_url require an OpenRouter model that accepts video references"
-                );
-                ensure!(
-                    !body.contains_key("input_references"),
-                    "Use only one of video_path, video_url or fields.input_references"
-                );
                 let url = match source {
-                    VideoSource::Url(url) => media_url(url, "video_url")?,
+                    VideoSource::Url(url) => url,
                     VideoSource::Path(path) => {
                         let bytes = read(&path, "Video reference", "video_url")?;
                         ensure!(
@@ -209,17 +271,21 @@ fn media_reference(kind: &str, url: String) -> Value {
 
 /// Signed URLs can depend on the exact spelling, so return the original string.
 fn media_url(value: String, field: &str) -> Result<String> {
-    ensure!(
+    parse_media_url(&value, field)?;
+    Ok(value)
+}
+
+fn parse_media_url(value: &str, field: &str) -> Result<Url> {
+    let url = Url::parse(value).ok().filter(|url| {
         value.split_once("://").is_some_and(|(scheme, rest)| {
             (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
                 && !rest.starts_with('/')
                 && !rest.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
-        }) && Url::parse(&value).is_ok_and(|url| {
-            url.has_host() && url.username().is_empty() && url.password().is_none()
-        }),
-        "{field} must be an HTTP(S) URL without a username or password"
-    );
-    Ok(value)
+        }) && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    });
+    url.with_context(|| format!("{field} must be an HTTP(S) URL without a username or password"))
 }
 
 /// Check the MP4 file type box, including compatible brands. Other formats such as
@@ -309,6 +375,7 @@ struct PriceEntry {
     category: String,
     endpoints: Vec<String>,
     display_name: Option<String>,
+    video_reference: Option<VideoReference>,
     #[serde(default)]
     prices: BTreeMap<String, Value>,
     #[serde(default)]
@@ -330,6 +397,7 @@ impl PriceEntry {
 pub struct MediaHub {
     client: Client,
     origin: Url,
+    openrouter_media: Vec<Url>,
     output_dir: Option<PathBuf>,
 }
 
@@ -345,6 +413,11 @@ impl MediaHub {
                 .build()
                 .map_err(|_| anyhow!("Could not initialize the media HTTP client"))?,
             origin: Url::parse(crate::hub::HUB_ORIGIN)?,
+            openrouter_media: vec![
+                Url::parse("https://openrouter.ai/api/v1/videos/media/")?,
+                Url::parse("https://eu.openrouter.ai/api/v1/videos/media/")?,
+                Url::parse("https://us.openrouter.ai/api/v1/videos/media/")?,
+            ],
             output_dir: dirs::download_dir()
                 .or_else(|| dirs::home_dir().map(|dir| dir.join("Downloads")))
                 .map(|dir| dir.join(OUTPUT_DIR)),
@@ -395,6 +468,12 @@ impl MediaHub {
             models.insert(
                 id.clone(),
                 Model {
+                    video_reference: match provider {
+                        Provider::Fal => VideoReference::Unsupported,
+                        Provider::OpenRouter => entry
+                            .video_reference
+                            .unwrap_or_else(|| VideoReference::legacy(&id)),
+                    },
                     id,
                     provider,
                     name: entry.display_name,
@@ -412,31 +491,20 @@ impl MediaHub {
         key: Option<&MediaKey>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Value> {
-        let (model_id, input, mut body) = input.into_body()?;
         let model = self
             .models()
-            .await?
-            .remove(&model_id)
+            .await
+            .context("No job was submitted. Could not load the video catalog")?
+            .remove(&input.model)
             .context("Unknown video model. Call video_models for current IDs")?;
+        let key = key.context(MISSING_KEY)?;
+        let (input, mut body) = input.prepare(self, &model, key).await?;
         let url = match model.provider {
-            Provider::OpenRouter => {
-                ensure!(
-                    !body.contains_key("image_url"),
-                    "Use the image_url argument or fields.frame_images for OpenRouter"
-                );
-                // Hub would drop this fal field and bill a job without the last frame.
-                ensure!(
-                    !body.contains_key("end_image_url"),
-                    "fields.end_image_url is a fal field, and video_models lists this model with the openrouter provider. Pass both frames in fields.frame_images, one with frame_type first_frame and one with last_frame, and omit image_path and image_url"
-                );
-                body.insert("model".into(), model_id.into());
-                self.origin.join(OPENROUTER)?
-            }
+            Provider::OpenRouter => self.origin.join(OPENROUTER)?,
             Provider::Fal => self
                 .origin
                 .join(&format!("{FAL}/{}", fal_model(&model.id)?))?,
         };
-        let key = key.context(MISSING_KEY)?;
         // Provider fields can carry large inline data even without a named attachment.
         let dir = self.output_dir().map(Path::to_owned);
         let provider = model.provider;
@@ -474,59 +542,71 @@ impl MediaHub {
             id: id.to_owned(),
             key_id: fingerprint(&key.token),
         };
-        Ok(json!({"job":job, "status":response["status"].as_str().unwrap_or("pending")}))
+        Ok(video_status(&job, &response))
     }
 
-    async fn result(&self, input: GetResult, key: Option<&MediaKey>) -> Result<Value> {
-        let job = &input.job;
+    async fn poll(&self, job: &Job, index: u32, key: &MediaKey) -> Result<(String, Value)> {
         ensure!(safe_segment(&job.id), "Invalid job ID");
         let path = match job.provider {
             Provider::OpenRouter => format!("{OPENROUTER}/{}", job.id),
             Provider::Fal => {
-                ensure!(input.index == 0, "fal has only output index 0");
+                ensure!(index == 0, "fal has only output index 0");
                 let model = fal_model(&job.model)?;
                 let (owner, rest) = model.split_once('/').context("Invalid fal model")?;
                 let app = rest.split('/').next().context("Invalid fal model")?;
                 format!("{FAL}/{owner}/{app}/requests/{}", job.id)
             }
         };
-        let key = key.context(MISSING_KEY)?;
         ensure!(
             job.key_id == fingerprint(&key.token),
             "This video job requires its original Hub and API key"
         );
-        let token = key.token.as_str();
-        let url = self.origin.join(&path)?;
         let status_url = if job.provider == Provider::Fal {
             self.origin.join(&format!("{path}/status"))?
         } else {
-            url.clone()
+            self.origin.join(&path)?
         };
-        let status = read_json(self.client.get(status_url).bearer_auth(token)).await?;
+        let status = read_json(self.client.get(status_url).bearer_auth(&key.token)).await?;
+        Ok((path, status))
+    }
+
+    fn openrouter_content(&self, path: &str, index: u32, key: &MediaKey) -> Result<RequestBuilder> {
+        let url = self.origin.join(&format!("{path}/content?index={index}"))?;
+        Ok(self.client.get(url).bearer_auth(&key.token))
+    }
+
+    async fn result(&self, input: GetResult, key: Option<&MediaKey>) -> Result<Value> {
+        let job = &input.job;
+        let key = key.context(MISSING_KEY)?;
+        let (path, status) = self.poll(job, input.index, key).await?;
         let state = status["status"]
             .as_str()
             .context("Hub response missing job status")?;
-        let mut result = json!({"job":job, "status":state});
+        let mut result = video_status(job, &status);
         if let Some(cost) = status.pointer("/usage/cost_rub").and_then(Value::as_number) {
             result["cost_rub"] = json!(cost);
         }
         if !state.eq_ignore_ascii_case("completed") {
             return Ok(result);
         }
+        if job.provider == Provider::OpenRouter {
+            result["has_reference_link"] = self
+                .signed_url(&job.id, &status, input.index)
+                .is_ok()
+                .into();
+        }
 
         let download = input.download.unwrap_or(true);
+        let token = key.token.as_str();
         let request = match job.provider {
             Provider::OpenRouter => {
                 if !download {
                     return Ok(result);
                 }
-                let mut content = self.origin.join(&format!("{path}/content"))?;
-                content
-                    .query_pairs_mut()
-                    .append_pair("index", &input.index.to_string());
-                self.client.get(content).bearer_auth(token)
+                self.openrouter_content(&path, input.index, key)?
             }
             Provider::Fal => {
+                let url = self.origin.join(&path)?;
                 let completed = read_json(self.client.get(url).bearer_auth(token)).await?;
                 let signed = completed
                     .pointer("/video/url")
@@ -558,6 +638,15 @@ impl MediaHub {
         result["path"] = json!(save_video(directory, response).await?);
         Ok(result)
     }
+}
+
+fn video_status(job: &Job, response: &Value) -> Value {
+    let state = response["status"].as_str().unwrap_or("pending");
+    let mut result = json!({"job":job, "status":state});
+    if state.eq_ignore_ascii_case("failed") {
+        result["error"] = references::failure_reason(&response["error"]).into();
+    }
+    result
 }
 
 fn safe_segment(part: &str) -> bool {
