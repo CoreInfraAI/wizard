@@ -458,10 +458,6 @@ pub(crate) fn build(
         verify_macos_app_signature(&bundle_dir.join("macos").join(format!("{product_name}.app")))?;
     }
 
-    let rpm_release = config["bundle"]["linux"]["rpm"]["release"]
-        .as_str()
-        .filter(|release| !release.is_empty())
-        .unwrap_or("1");
     // RELEASE_TARGETS: update when adding a release platform.
     let updater_artifacts = match platform {
         "darwin" => vec![
@@ -470,11 +466,22 @@ pub(crate) fn build(
                 .join(format!("{product_name}.app.tar.gz")),
         ],
         "linux" => {
+            // Tauri derives the package ID and local bundle filenames from the
+            // Linux product name. Public download URLs use the shared brand.
+            let linux: Value =
+                serde_json::from_slice(&fs::read(paths.wizard.join("tauri.linux.conf.json"))?)?;
+            let package = linux["productName"]
+                .as_str()
+                .context("tauri.linux.conf.json productName must be a string")?;
+            let rpm_release = config["bundle"]["linux"]["rpm"]["release"]
+                .as_str()
+                .filter(|release| !release.is_empty())
+                .unwrap_or("1");
             let deb = bundle_dir
                 .join("deb")
-                .join(format!("{product_name}_{version}_{arch}.deb"));
+                .join(format!("{package}_{version}_{arch}.deb"));
             let rpm = bundle_dir.join("rpm").join(rpm_package_name(
-                product_name,
+                package,
                 &version,
                 rpm_release,
                 arch,
@@ -537,22 +544,14 @@ pub(crate) fn build(
                 &bundle_dir.join(LINUX_PUBLIC_KEY),
                 &output.join(LINUX_PUBLIC_KEY),
             )?;
-            let packages = [
-                ("deb", format!("{product_name}_{version}_{arch}.deb")),
-                (
-                    "rpm",
-                    rpm_package_name(product_name, &version, rpm_release, arch)?,
-                ),
-            ];
-            for (format, installer) in packages {
-                copy(
-                    format!("{format}/{installer}"),
-                    format!("{release_name}-linux-{arch}.{format}"),
-                )?;
-                copy(
-                    format!("{format}/{installer}.sig"),
-                    format!("{release_name}-linux-{arch}.{format}.sig"),
-                )?;
+            for package in &updater_artifacts {
+                let format = package
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .context("Linux package has no file extension")?;
+                let asset = output.join(format!("{release_name}-linux-{arch}.{format}"));
+                move_artifact(package, &asset)?;
+                move_artifact(&signature_path(package), &signature_path(&asset))?;
             }
             Ok(())
         }
@@ -916,16 +915,16 @@ mod tests {
             ("1.1.1".to_owned(), "0.dev.12".to_owned())
         );
         assert_eq!(
-            rpm_package_name("CoreInfra Wizard", &dev, "1", "amd64")
+            rpm_package_name("coreinfra-wizard", &dev, "1", "amd64")
                 .expect("valid RPM package name"),
-            "CoreInfra Wizard-1.1.1-0.dev.12.x86_64.rpm"
+            "coreinfra-wizard-1.1.1-0.dev.12.x86_64.rpm"
         );
 
         let stable = semver::Version::parse("1.1.1").expect("valid stable version");
         assert_eq!(
-            rpm_package_name("CoreInfra Wizard", &stable, "3", "arm64")
+            rpm_package_name("coreinfra-wizard", &stable, "3", "arm64")
                 .expect("valid RPM package name"),
-            "CoreInfra Wizard-1.1.1-3.aarch64.rpm"
+            "coreinfra-wizard-1.1.1-3.aarch64.rpm"
         );
     }
 }
