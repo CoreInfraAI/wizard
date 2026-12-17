@@ -87,3 +87,16 @@ if [[ $packaged != "$key_path ${digest%% *}" ]]; then
     echo "Expected exactly the channel public key in the Wizard RPM key directory" >&2
     exit 1
 fi
+
+# Tauri preserves the build user's file modes in the RPM. A restrictive
+# umask can produce a signed package that only root can launch or update.
+rpm --dbpath "$GNUPGHOME/rpm" -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" |
+    awk '
+        $2 == "/usr/bin/coreinfra-wizard" || $2 == "/usr/libexec/coreinfra-wizard-update" {
+            if ($1 != "-rwxr-xr-x") bad = 1
+        }
+        $2 == "/usr/share/coreinfra-wizard/keys/release.key" || $2 ~ /^\/usr\/share\/applications\/.*\.desktop$/ {
+            if ($1 != "-rw-r--r--") bad = 1
+        }
+        bad { print "Unexpected Wizard RPM permissions: " $0 > "/dev/stderr"; exit 1 }
+    '
