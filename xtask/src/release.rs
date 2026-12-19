@@ -30,7 +30,6 @@ fn linux_fingerprint() -> Result<String> {
 pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
     let repository = required_env("GITHUB_REPOSITORY")?;
     let commit = required_env("GITHUB_SHA")?;
-    let fingerprint = linux_fingerprint()?;
     let version = if dev {
         dev_tag::get_or_create(&repository, &commit)?
     } else {
@@ -53,16 +52,6 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
         }
         if release["prerelease"].as_bool() != Some(dev) {
             bail!("release {tag} has an unexpected prerelease status");
-        }
-        if !release["body"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(&fingerprint)
-        {
-            bail!(
-                "draft release {tag} does not list Linux signing key fingerprint {fingerprint}; \
-                 delete the draft or correct its notes"
-            );
         }
         release["id"]
             .as_u64()
@@ -97,15 +86,6 @@ pub(crate) fn create(paths: &Paths, dev: bool) -> Result<()> {
             let url = release_asset_url(&repository, &tag, &format!("{release_name}-{suffix}"));
             writeln!(body, "| {platform} | {architecture} | [{label}]({url}) |")?;
         }
-        let key_url = release_asset_url(&repository, &tag, LINUX_PUBLIC_KEY);
-        writeln!(
-            body,
-            "\nLinux packages use this [OpenPGP public key]({key_url}) with fingerprint `{fingerprint}`. \
-             Install on Fedora with `sudo dnf install ./{release_name}-linux-amd64.rpm` or \
-             on Ubuntu with `sudo dpkg -i ./{release_name}-linux-amd64.deb`. \
-             Wizard verifies RPM updates without a system-wide key import. \
-             [Verification instructions](https://github.com/{repository}/blob/{tag}/crates/wizard-gui/linux/README.md)"
-        )?;
         create_github_release(
             &repository,
             &tag,

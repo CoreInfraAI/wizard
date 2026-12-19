@@ -76,8 +76,9 @@ once to replace a preview RPM named `core-infra-wizard` with `coreinfra-wizard`.
 
 Download `CoreInfra-Wizard-linux.asc` from the same release. Stable and
 development releases use separate keys. Check for exactly one primary key
-and compare its full fingerprint with a trusted copy for your channel.
-Each release lists its expected fingerprint. Stop if they differ.
+and compare its full fingerprint with the trusted fingerprint for your
+channel (`E6F103AC6A4704DA733FC9538226BC65F8E6BC65` for stable releases).
+Stop if they differ.
 
 ```sh
 gpg --show-keys --with-fingerprint CoreInfra-Wizard-linux.asc
