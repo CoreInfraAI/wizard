@@ -25,6 +25,7 @@ mod system_proxy;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
 mod updater;
+mod window_focus;
 #[cfg(feature = "updater-e2e")]
 pub use updater::fixture::run as run_updater_fixture;
 
@@ -272,6 +273,6 @@ fn open_main_window(app: &tauri::AppHandle, show_settings: bool) -> Result<()> {
     window.set_title(&format!("{} v{}", config.title, app.package_info().version))?;
     window.show()?;
     window.unminimize()?;
-    window.set_focus()?;
+    window_focus::focus_window(&window)?;
     Ok(())
 }
