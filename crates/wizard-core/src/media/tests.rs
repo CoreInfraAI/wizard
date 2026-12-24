@@ -215,6 +215,25 @@ impl Fixture {
                                     .body(Full::new(Bytes::from(bytes)))
                                     .expect("audio response"));
                             }
+                            if authorized && head.method == "POST" && path == uploads::TMP_FILES {
+                                // A file holding a status code gets that answer.
+                                let code = core::str::from_utf8(&bytes)
+                                    .ok()
+                                    .and_then(|text| text.parse::<u16>().ok())
+                                    .unwrap_or(201);
+                                let origin = if bytes.ends_with(b"foreign") {
+                                    "https://untrusted.invalid"
+                                } else {
+                                    &origin
+                                };
+                                let answer = json!({"id":"file-1","object":"tmp_file",
+                                    "url":format!("{origin}{}/file-1", uploads::TMP_FILES),
+                                    "bytes":bytes.len()});
+                                return Ok(HttpResponse::builder()
+                                    .status(code)
+                                    .body(Full::new(Bytes::from(answer.to_string())))
+                                    .expect("upload response"));
+                            }
                             if authorized && head.method == "POST" && path == images::IMAGES {
                                 let (code, mime, bytes) = image_answer(&body);
                                 return Ok(HttpResponse::builder()
@@ -1164,7 +1183,8 @@ async fn speech_catalog_joins_prices_and_details_validate_the_model() -> Result<
             "transcription_models",
             "transcription_create",
             "image_models",
-            "image_create"
+            "image_create",
+            "file_upload"
         ]
     );
     let tools = tools["result"]["tools"].as_array().context("tools")?;
@@ -1943,7 +1963,7 @@ async fn video_references_reject_unusable_sources_before_submission() -> Result<
                 json!({"model":model,"video_path":"clip.mp4"}),
             )
             .await?;
-        assert!(message.contains("video_job") && message.contains("HTTPS video_url"));
+        assert!(message.contains("video_job") && message.contains("file_upload"));
     }
     for args in [
         json!({"model":SEEDANCE,"video_url":"http://example.com/clip.mp4?sig=secret"}),
@@ -2149,6 +2169,76 @@ async fn video_create_inlines_local_mp4_and_preserves_edit_fields() -> Result<()
             json!({"model":GEMINI,"task":"generate","input_references":refs(m4v)}),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_upload_returns_a_link_usable_in_other_tools() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let downloads = fixture.dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    std::fs::write(downloads.join("last.png"), PNG)?;
+    let result = fixture
+        .call(&server, "file_upload", json!({"path":"last.png"}))
+        .await?;
+    let link = fixture.hub.origin.join("/v1/tmp-files/file-1")?;
+    assert_eq!(result["structuredContent"], json!({"url":link.as_str()}));
+    fixture
+        .call(
+            &server,
+            "image_create",
+            json!({"model":IMAGE_MODEL,"prompt":"x","references":[link.as_str()]}),
+        )
+        .await?;
+    assert_eq!(
+        posts(&fixture, images::IMAGES)[0]["input_references"][0]["image_url"]["url"],
+        link.as_str()
+    );
+    // The production form of the link is a public HTTPS URL for video_url.
+    assert!(
+        references::check_video_url(&format!(
+            "{}{}/file-1",
+            crate::hub::HUB_ORIGIN,
+            uploads::TMP_FILES
+        ))
+        .is_ok()
+    );
+
+    std::fs::write(fixture.dir.path().join("outside.png"), PNG)?;
+    std::fs::File::create(downloads.join("large.bin"))?
+        .set_len(uploads::MAX_UPLOAD_BYTES as u64 + 1)?;
+    for path in ["../outside.png", "missing.png", "large.bin", SIGNED_URL] {
+        fixture
+            .rejection(&server, "file_upload", json!({"path":path}))
+            .await?;
+    }
+    let cancelled = fixture
+        .hub
+        .file_upload(
+            serde_json::from_value(json!({"path":"last.png"}))?,
+            Some(&key(KEY)),
+            &|| true,
+        )
+        .await
+        .expect_err("cancelled");
+    assert_eq!(cancelled.to_string(), REQUEST_CANCELLED);
+    assert_eq!(posts(&fixture, uploads::TMP_FILES).len(), 1);
+    for (content, expected) in [
+        ("400", "balance"),
+        ("405", "does not accept file uploads yet"),
+        ("413", "larger"),
+        ("415", "Hub accepts"),
+        ("429", "full"),
+        ("500", "HTTP 500"),
+        ("foreign", "no usable file URL"),
+    ] {
+        std::fs::write(downloads.join("answer"), content)?;
+        let message = fixture
+            .rejection(&server, "file_upload", json!({"path":"answer"}))
+            .await?;
+        assert!(message.contains(expected), "{content}: {message}");
+    }
     Ok(())
 }
 

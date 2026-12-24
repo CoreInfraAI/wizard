@@ -9,6 +9,7 @@ pub mod keys;
 mod references;
 pub mod server;
 pub mod stdio;
+mod uploads;
 
 use alloc::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -73,7 +74,8 @@ struct Create {
     /// Local MP4 (up to 24 MiB) for Gemini Omni only. Use an absolute path inside
     /// Downloads/CoreInfra Media or a path relative to it. For generated clips prefer `video_job`.
     video_path: Option<String>,
-    /// Public HTTPS video URL the provider can fetch. Omit `fields.input_references`.
+    /// Public HTTPS video URL the provider can fetch, or a url from `file_upload`.
+    /// Omit `fields.input_references`.
     video_url: Option<String>,
     /// Reuse a completed `OpenRouter` video. Copy the original `job` from `video_result`,
     /// even if the new model differs. Wizard passes its temporary link privately.
@@ -209,7 +211,9 @@ impl VideoInput {
                 &std::fs::canonicalize(dir),
                 MAX_INPUT_BYTES,
                 label,
-                &format!("{label} is too large: at most 24 MiB"),
+                &format!(
+                    "{label} is too large: at most 24 MiB. Pass it to file_upload and use the returned url in {url_argument}"
+                ),
                 url_argument,
             )
         };
