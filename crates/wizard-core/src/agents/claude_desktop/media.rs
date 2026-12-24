@@ -7,7 +7,7 @@ use std::path::PathBuf;
 const MARKET: &str = "coreinfra-wizard";
 const REPO: &str = "CoreInfraAI/wizard";
 // Desktop requires a published full commit SHA for unattended installation.
-const REVISION: &str = "b550bb052fe018224bac1493f1a4b22c0eacb93a";
+const REVISION: &str = "50d9736c256e1288e244d7840c68cf6bb287f152";
 const SERVER: &str = "coreinfra_media";
 const CATALOG_TOOLS: &[&str] = &[
     "video_models",
