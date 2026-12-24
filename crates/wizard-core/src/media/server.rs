@@ -2,6 +2,7 @@ use super::{
     Create, GetResult, MediaHub, MediaKey,
     audio::{SpeechCreate, SpeechModels, TranscriptionCreate},
     images::ImageCreate,
+    uploads::FileUpload,
 };
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -102,6 +103,13 @@ impl Tools {
                     .image_create(input, self.key.as_deref(), cancelled)
                     .await
             }
+            "file_upload" => {
+                let input: FileUpload =
+                    serde_json::from_value(args).context("Invalid file_upload arguments")?;
+                self.hub
+                    .file_upload(input, self.key.as_deref(), cancelled)
+                    .await
+            }
             _ => bail!("Unknown media tool"),
         }
     }
@@ -134,9 +142,9 @@ impl ServerHandler for Tools {
         _: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
         core::future::ready(Ok(ListToolsResult::with_all_items(vec![
-            Tool::new("video_models", "List Hub video models, providers, prices in RUB per second, and the media folder. Check video_reference for accepted video inputs. Both https_only and https_or_mp4 accept video_job and public HTTPS video_url. Only https_or_mp4 accepts a local video_path. For unknown models verify support first.", schema_for_type::<NoArgs>())
+            Tool::new("video_models", "List Hub video models, providers, prices in RUB per second, and the media folder. Check video_reference for accepted video inputs. Both https_only and https_or_mp4 accept video_job and public HTTPS video_url. Only https_or_mp4 accepts a local video_path. For https_only, pass a local MP4 through file_upload. For unknown models verify support first.", schema_for_type::<NoArgs>())
                 .with_annotations(ToolAnnotations::new().read_only(true)),
-            paid_tool::<Create>("video_create", "Submit one paid video generation. Keep the returned job for video_result. Check video_reference in video_models first. For a generated video, pass its original job as video_job, even across models. For Seedance, Wan and Hailuo 3 use video_job or a public HTTPS video_url and omit fields.task. Seedance requires at least 407696 input pixels per frame. For Seedance 2.5 edits, use a 4–30 second source, describe the edit in the prompt, set fields.duration to -1 and omit fields.aspect_ratio and fields.size. Only Gemini Omni accepts video_path (MP4) and needs fields.duration for edits. Use image_path or image_url for a first frame. Supply only one input. Local files must be in Downloads/CoreInfra Media, up to 24 MiB. If this client has a built-in video tool, use it for ordinary requests and call video_create only when the user asks for CoreInfra/Hub or a Hub model, or explicitly agrees to spend Hub balance after that tool fails or refuses. Never retry an uncertain submission automatically."),
+            paid_tool::<Create>("video_create", "Submit one paid video generation. Keep the returned job for video_result. Check video_reference in video_models first. For a generated video, pass its original job as video_job, even across models. For Seedance, Wan and Hailuo 3 use video_job or video_url (public HTTPS or from file_upload) and omit fields.task. Seedance requires at least 407696 input pixels per frame. For Seedance 2.5 edits, use a 4–30 second source, describe the edit in the prompt, set fields.duration to -1 and omit fields.aspect_ratio and fields.size. Only Gemini Omni accepts video_path (MP4) and needs fields.duration for edits. Use image_path or image_url for a first frame. Supply only one input. Local files must be in Downloads/CoreInfra Media, up to 24 MiB. For a local file in a URL field, call file_upload first. If this client has a built-in video tool, use it for ordinary requests and call video_create only when the user asks for CoreInfra/Hub or a Hub model, or explicitly agrees to spend Hub balance after that tool fails or refuses. Never retry an uncertain submission automatically."),
             Tool::new("video_result", "Poll a job with its original connection. A completed download returns an MP4 path in Downloads/CoreInfra Media. When has_reference_link is true, reuse this output by passing the job to video_create as video_job and the same index as video_index. Wizard rechecks a missing link once for an unexpired download. The link is temporary. Wizard checks access when you submit.", schema_for_type::<GetResult>()),
             Tool::new("speech_models", "List Hub text-to-speech models with formats and RUB per 1000 characters. Pass model to get its voices and parameters.", schema_for_type::<SpeechModels>())
                 .with_annotations(ToolAnnotations::new().read_only(true)),
@@ -147,6 +155,8 @@ impl ServerHandler for Tools {
             Tool::new("image_models", "List Hub image model IDs and price ranges in RUB per image, and the folder where images are read and saved.", schema_for_type::<NoArgs>())
                 .with_annotations(ToolAnnotations::new().read_only(true)),
             paid_tool::<ImageCreate>("image_create", "Generate or edit images once (paid per image). Saves each image to the user's Downloads/CoreInfra Media folder and returns its absolute path. Use reference_paths for files in that folder and references for HTTP(S) URLs or inline data URIs. If this client has a built-in image tool, use it for ordinary requests and call image_create only when the user asks for CoreInfra/Hub or a Hub model, or explicitly agrees to spend Hub balance after that tool fails or refuses. Model IDs come from image_models. Never retry an uncertain request automatically."),
+            Tool::new("file_upload", "Upload one local image, video, audio or PDF file (up to 50 MiB) from Downloads/CoreInfra Media to the user's Hub, free. Returns a url that works for one hour in any field of these tools that takes a link, such as video_url, image_url, audio_url, references, fields.frame_images or fields.input_references. The url opens only for models called through this Hub. Prefer the local path arguments where a tool has them.", schema_for_type::<FileUpload>())
+                .with_annotations(ToolAnnotations::new().read_only(false).destructive(false)),
         ])))
     }
 

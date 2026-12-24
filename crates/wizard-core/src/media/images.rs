@@ -21,7 +21,7 @@ const MAX_IMAGE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 const UNCERTAIN: &str =
     "Image generation failed. If the outcome is uncertain, do not submit again automatically";
-const TOO_LARGE_REFERENCES: &str = "Reference images are too large: at most about 24 MiB together. Use smaller pictures or fewer references";
+const TOO_LARGE_REFERENCES: &str = "Reference images are too large: at most about 24 MiB together. Use smaller pictures or fewer references, or pass them to file_upload and use the returned urls in references";
 pub(super) const NOT_AN_IMAGE: &str = "Reference image must be a PNG, JPEG, WebP or GIF file";
 
 fn default_one() -> u8 {

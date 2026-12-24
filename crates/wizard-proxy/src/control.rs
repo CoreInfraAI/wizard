@@ -15,7 +15,7 @@ const MAX_RESPONSE: usize = 1024;
 
 /// Include the proxy revision so incompatible development builds with the same
 /// application version are replaced once instead of keeping an old daemon alive.
-pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+proxy.5");
+pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+proxy.6");
 
 /// Current runtime permission to proxy, not upstream health or token validity.
 /// Both ports remain bound while the managed server is running.

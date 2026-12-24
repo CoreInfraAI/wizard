@@ -445,7 +445,7 @@ impl MediaHub {
                         &folder,
                         MAX_INPUT_BYTES,
                         "Audio file",
-                        "Audio file is too large: at most about 24 MiB",
+                        "Audio file is too large: at most about 24 MiB. Pass it to file_upload and use the returned url in audio_url",
                         "audio_url",
                     )?;
                     ensure!(!bytes.is_empty(), "Audio file is empty: {path}");

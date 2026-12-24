@@ -50,7 +50,7 @@ impl VideoReference {
     pub(super) fn check_local(self) -> Result<()> {
         ensure!(
             self == Self::HttpsOrMp4,
-            "This model needs a public HTTPS video reference. For a generated clip, pass the original job as video_job. Otherwise supply a public HTTPS video_url. Do not upload a file without permission."
+            "This model needs a public HTTPS video reference. For a generated clip, pass the original job as video_job. For a local MP4, call file_upload and pass the returned url as video_url. Otherwise supply a public HTTPS video_url."
         );
         Ok(())
     }

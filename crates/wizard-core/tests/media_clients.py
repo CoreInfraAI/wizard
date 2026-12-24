@@ -11,7 +11,8 @@ import threading
 
 MEDIA_SKILLS = {"coreinfra-video", "coreinfra-speech", "coreinfra-transcription", "coreinfra-image"}
 MEDIA_TOOLS = {"video_models", "video_create", "video_result", "speech_models", "speech_create",
-               "transcription_models", "transcription_create", "image_models", "image_create"}
+               "transcription_models", "transcription_create", "image_models", "image_create",
+               "file_upload"}
 
 
 def receive(channel, timeout, operation):
