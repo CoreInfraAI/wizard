@@ -41,7 +41,7 @@ pub(crate) async fn open_logs(app: tauri::AppHandle) -> Result<(), String> {
         };
         window.show()?;
         window.unminimize()?;
-        window.set_focus()?;
+        crate::window_focus::focus_window(&window)?;
         Ok(())
     })();
     result.map_err(|error| format!("{error:#}"))
