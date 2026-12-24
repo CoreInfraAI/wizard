@@ -1606,6 +1606,50 @@ fn media_urls_require_an_absolute_http_url_and_do_not_echo_secrets() -> Result<(
 }
 
 #[tokio::test]
+async fn openrouter_video_rejects_audio_before_billing() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let server = fixture.start(Some(key(KEY))).await?;
+    let url = format!("{}{}/file-1", crate::hub::HUB_ORIGIN, uploads::TMP_FILES);
+    for args in [
+        json!({"model":WAN,"video_url":url,"fields":{"duration":5,"audio":false}}),
+        json!({"model":ROUTED_MODEL,"fields_json":r#"{"audio":true}"#}),
+        json!({"model":OR_MODEL,"fields":{"audio":false,"generate_audio":true}}),
+    ] {
+        let message = fixture.rejection(&server, "video_create", args).await?;
+        assert!(
+            message.contains("fields.audio") && message.contains("fields.generate_audio"),
+            "{message}"
+        );
+    }
+    assert!(posts(&fixture, OPENROUTER).is_empty());
+
+    fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":WAN,"video_url":url,"fields":{"duration":5,"generate_audio":false}}),
+        )
+        .await?;
+    assert_eq!(
+        posts(&fixture, OPENROUTER),
+        [json!({"model":WAN,"duration":5,"generate_audio":false,
+            "input_references":[{"type":"video_url","video_url":{"url":url}}]})]
+    );
+    fixture
+        .call(
+            &server,
+            "video_create",
+            json!({"model":FAL_MODEL,"fields":{"audio":false}}),
+        )
+        .await?;
+    assert_eq!(
+        posts(&fixture, &format!("{FAL}/{FAL_MODEL}")),
+        [json!({"audio":false})]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn video_create_forwards_urls_to_both_providers_without_fetching_them() -> Result<()> {
     let mut fixture = Fixture::new().await?;
     fixture.hub.output_dir = None;

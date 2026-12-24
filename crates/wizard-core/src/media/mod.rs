@@ -121,6 +121,10 @@ impl Create {
         )?;
         if model.provider == Provider::OpenRouter {
             ensure!(
+                !body.contains_key("audio"),
+                "No job was submitted. OpenRouter video does not support fields.audio. Use fields.generate_audio with a boolean value."
+            );
+            ensure!(
                 !body.contains_key("image_url"),
                 "Use the image_url argument or fields.frame_images for OpenRouter"
             );

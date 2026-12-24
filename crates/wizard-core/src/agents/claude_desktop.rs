@@ -877,7 +877,7 @@ mod tests {
         let current = json::read(&fixture.files[0])?;
         let mut previous = current.clone();
         previous["allowedPluginMarketplaces"][0]["ref"] =
-            json!("ccf0217ceb267f35582bf828c08658eaab36a4d3");
+            json!("b550bb052fe018224bac1493f1a4b22c0eacb93a");
         std::fs::write(&fixture.files[0], previous.to_string())?;
         assert!(media_needs_apply(true)?);
         fixture.apply(prepare(true)?, true)?;
